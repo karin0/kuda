@@ -166,9 +166,11 @@ impl App {
             self.reply(message, "Already queued");
             return Ok(());
         }
+        // The date of a forwarded message is the time of the forwarding.
+        let sent = (message.origin.as_ref()).map_or(message.date, |origin| origin.date);
         let (label, named) = match media.name.and_then(name::clean) {
             Some(name) => (name, true),
-            None => (name::moment(message.date, &self.zone)?, false),
+            None => (name::moment(sent, &self.zone)?, false),
         };
         let (chat, topic) = (message.chat.id, message.topic());
         let tx = self.conn.unchecked_transaction()?;

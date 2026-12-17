@@ -11,7 +11,8 @@ under the message queues the failed files again, and so does forwarding a failed
 once more.
 
 A file is saved as `<name> [<file_unique_id>].<extension>`, where the name is the one
-its sender gave it, or the time its message was sent for a file without one. Telegram
+its sender gave it. A file without one is named after the time its message was sent,
+which for a forwarded message is the time of the original. Telegram
 gives a file the same `file_unique_id` every time it is sent, so the bot answers a file
 whose id is already in a name of the download directory with that name and does not
 download it again. Renaming a saved file keeps this working as long as the bracketed

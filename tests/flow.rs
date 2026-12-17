@@ -411,6 +411,25 @@ fn a_photo_is_saved_in_its_largest_size_under_the_time_it_was_sent() {
 }
 
 #[test]
+fn a_forwarded_file_without_a_name_is_saved_under_the_time_its_original_was_sent() {
+    let world = World::new();
+    let _bot = world.bot();
+    fs::create_dir(world.served("voice")).expect("the server's directory");
+    world.message(
+        OWNER,
+        &json!({
+            "message_id": 5, "date": 86_400 * 400,
+            "forward_origin": {"type": "hidden_user", "date": 86_400 + 3723},
+            "voice": {"file_id": "note", "file_unique_id": "V1", "file_size": 5},
+        }),
+    );
+    world.nth("getFile", 0);
+    world.complete("voice/file_0.oga", "voice");
+    world.nth("editMessageText", 0);
+    assert!(world.saved("1970-01-02 01-02-03 [V1].oga").exists());
+}
+
+#[test]
 fn a_download_shows_how_much_of_the_file_is_in_the_servers_temp_directory() {
     let world = World::new();
     let _bot = world.bot();

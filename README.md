@@ -39,8 +39,8 @@ Kuda reads its environment:
 - `TELEGRAM_BOT_TOKEN`, required.
 - `TELEGRAM_API_BASE_URL`, required, the address of the local Bot API server, such as
   `http://127.0.0.1:8081`.
-- `OWNER_ID`, required, the id of the one Telegram user the bot serves. Messages from
-  anyone else are ignored.
+- `OWNER_ID`, required, the id of the one Telegram user the bot serves. The bot reads
+  only its private chat with that user.
 - `SERVER_DIR`, required, the server's directory for this bot as Kuda sees it.
 - `DOWNLOAD_DIR`, required, where the files are saved.
 - `DB_PATH`, defaulting to `kuda.db` in the working directory, the SQLite database of

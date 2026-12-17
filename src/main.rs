@@ -137,10 +137,7 @@ impl<'a> Media<'a> {
 impl App {
     fn update(&mut self, update: &Update) -> Result<()> {
         if let Some(message) = &update.message
-            && message
-                .from
-                .as_ref()
-                .is_some_and(|user| user.id == self.owner)
+            && message.chat.id == self.owner
         {
             self.message(message)?;
         }
@@ -517,6 +514,14 @@ fn var(name: &'static str) -> Result<String> {
     env::var(name).context(name)
 }
 
+/// The owner, whose private chat with the bot has the owner's id. A group or a channel
+/// has a negative id.
+fn owner() -> Result<i64> {
+    let owner = var("OWNER_ID")?.parse().context("OWNER_ID")?;
+    ensure!(owner > 0, "OWNER_ID: {owner} is not the id of a user");
+    Ok(owner)
+}
+
 fn directory(name: &'static str) -> Result<PathBuf> {
     let path = PathBuf::from(var(name)?);
     ensure!(
@@ -539,7 +544,7 @@ fn main() -> Result<()> {
         ))?,
         client: Arc::clone(&client),
         events: events.clone(),
-        owner: var("OWNER_ID")?.parse().context("OWNER_ID")?,
+        owner: owner()?,
         served: directory("SERVER_DIR")?,
         saved: directory("DOWNLOAD_DIR")?,
         token,

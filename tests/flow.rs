@@ -100,7 +100,13 @@ impl World {
     }
 
     fn bot(&self) -> Bot {
-        Bot(Command::new(env!("CARGO_BIN_EXE_kuda"))
+        Bot(self.command().spawn().expect("the bot"))
+    }
+
+    /// The bot as the tests run it, with its environment.
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kuda"));
+        command
             .env("TELEGRAM_BOT_TOKEN", TOKEN)
             .env("TELEGRAM_API_BASE_URL", &self.base)
             .env("OWNER_ID", OWNER.to_string())
@@ -110,9 +116,8 @@ impl World {
             .env("TZ", "UTC")
             .env("RUST_LOG", "error")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("the bot"))
+            .stdout(Stdio::null());
+        command
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -511,12 +516,19 @@ fn a_file_already_in_the_download_directory_is_not_fetched_again() {
 }
 
 #[test]
-fn only_the_owner_is_served_and_a_message_without_a_file_gets_a_hint() {
+fn only_the_private_chat_with_the_owner_is_served_and_a_message_without_a_file_gets_a_hint() {
     let world = World::new();
     let _bot = world.bot();
     world.message(
         STRANGER,
-        &json!({"message_id": 4, "video": {"file_id": "F", "file_unique_id": "U0"}}),
+        &json!({"message_id": 3, "video": {"file_id": "F", "file_unique_id": "U0"}}),
+    );
+    world.message(
+        OWNER,
+        &json!({
+            "message_id": 4, "chat": {"id": -100},
+            "video": {"file_id": "G", "file_unique_id": "U1"},
+        }),
     );
     world.message(OWNER, &json!({"message_id": 5, "text": "hi"}));
     let hint = world.nth("sendMessage", 0);
@@ -529,6 +541,15 @@ fn only_the_owner_is_served_and_a_message_without_a_file_gets_a_hint() {
         "{hint}"
     );
     assert_eq!(world.count("getFile"), 0);
+}
+
+#[test]
+fn an_owner_that_is_no_user_stops_the_bot() {
+    let world = World::new();
+    let mut bot = Bot((world.command().env("OWNER_ID", "-100"))
+        .spawn()
+        .expect("the bot"));
+    assert!(!bot.ended());
 }
 
 #[test]

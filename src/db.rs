@@ -1,0 +1,266 @@
+//! The files still to save, which outlive the process, and the status message each
+//! batch of them reports to.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Result, params};
+
+/// A file to save.
+pub struct Task {
+    pub id: i64,
+    pub batch: i64,
+    /// The `file_unique_id`, which is the same every time the file is sent.
+    pub unique: String,
+    /// The `file_id` that `getFile` takes.
+    pub file: String,
+    /// The name its sender gave it, or the time it was sent.
+    pub label: String,
+    /// Whether `label` is a name its sender gave it.
+    pub named: bool,
+    pub size: Option<u64>,
+}
+
+/// A task as it arrives, before it has an id.
+pub struct Arrival<'a> {
+    pub unique: &'a str,
+    pub file: &'a str,
+    pub label: &'a str,
+    pub named: bool,
+    pub size: Option<u64>,
+}
+
+/// Where a batch's status message stands.
+pub struct Place {
+    pub chat: i64,
+    pub topic: Option<i64>,
+    pub message: i64,
+}
+
+/// How far a batch has come.
+pub struct Tally {
+    pub saved: u64,
+    pub bytes: u64,
+    pub waiting: u64,
+    /// The label and the reason of each failed task.
+    pub failed: Vec<(String, String)>,
+}
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS batch (
+            id      INTEGER PRIMARY KEY,
+            chat    INTEGER NOT NULL,
+            topic   INTEGER,
+            message INTEGER NOT NULL,
+            saved   INTEGER NOT NULL DEFAULT 0,
+            bytes   INTEGER NOT NULL DEFAULT 0,
+            stale   INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS task (
+            id      INTEGER PRIMARY KEY,
+            batch   INTEGER NOT NULL REFERENCES batch (id),
+            uniq    TEXT NOT NULL UNIQUE,
+            file    TEXT NOT NULL,
+            label   TEXT NOT NULL,
+            named   INTEGER NOT NULL,
+            size    INTEGER,
+            error   TEXT
+        ) STRICT;",
+    )?;
+    Ok(conn)
+}
+
+/// Whether the file `unique` has a task.
+pub fn queued(conn: &Connection, unique: &str) -> Result<bool> {
+    conn.query_one(
+        "SELECT EXISTS (SELECT 1 FROM task WHERE uniq = ?1)",
+        [unique],
+        |row| row.get(0),
+    )
+}
+
+/// The newest batch at a place that still has a task waiting, which a new task joins.
+pub fn open_batch(conn: &Connection, chat: i64, topic: Option<i64>) -> Result<Option<i64>> {
+    conn.query_one(
+        "SELECT max(batch.id) FROM batch JOIN task ON task.batch = batch.id
+            WHERE chat = ?1 AND topic IS ?2 AND error IS NULL",
+        params![chat, topic],
+        |row| row.get(0),
+    )
+}
+
+pub fn new_batch(conn: &Connection, place: &Place) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO batch (chat, topic, message) VALUES (?1, ?2, ?3)",
+        params![place.chat, place.topic, place.message],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn add_task(conn: &Connection, batch: i64, task: &Arrival<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO task (batch, uniq, file, label, named, size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            batch,
+            task.unique,
+            task.file,
+            task.label,
+            task.named,
+            task.size
+        ],
+    )?;
+    Ok(())
+}
+
+/// The waiting task that arrived first.
+pub fn next(conn: &Connection) -> Result<Option<Task>> {
+    conn.query_one(
+        "SELECT id, batch, uniq, file, label, named, size FROM task
+            WHERE error IS NULL ORDER BY id LIMIT 1",
+        [],
+        |row| {
+            Ok(Task {
+                id: row.get(0)?,
+                batch: row.get(1)?,
+                unique: row.get(2)?,
+                file: row.get(3)?,
+                label: row.get(4)?,
+                named: row.get(5)?,
+                size: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Counts a task's file of `bytes` as saved and forgets the task.
+pub fn save(conn: &Connection, task: &Task, bytes: u64) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM task WHERE id = ?1", [task.id])?;
+    tx.execute(
+        "UPDATE batch SET saved = saved + 1, bytes = bytes + ?2 WHERE id = ?1",
+        params![task.batch, bytes],
+    )?;
+    tx.commit()
+}
+
+pub fn fail(conn: &Connection, task: &Task, reason: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE task SET error = ?2 WHERE id = ?1",
+        params![task.id, reason],
+    )?;
+    Ok(())
+}
+
+/// Puts the failed tasks of a batch back in the queue and returns how many they were.
+pub fn retry(conn: &Connection, batch: i64) -> Result<usize> {
+    conn.execute(
+        "UPDATE task SET error = NULL WHERE batch = ?1 AND error IS NOT NULL",
+        [batch],
+    )
+}
+
+/// Puts the failed task of the file `unique` back in the queue with `file`, the
+/// `file_id` it arrived with again, and returns its batch. A `file_id` belongs to one
+/// bot, so the stored one may be of a bot that has been replaced since.
+pub fn retry_file(conn: &Connection, unique: &str, file: &str) -> Result<Option<i64>> {
+    conn.query_one(
+        "UPDATE task SET error = NULL, file = ?2 WHERE uniq = ?1 AND error IS NOT NULL
+            RETURNING batch",
+        [unique, file],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub fn place(conn: &Connection, batch: i64) -> Result<Place> {
+    conn.query_one(
+        "SELECT chat, topic, message FROM batch WHERE id = ?1",
+        [batch],
+        |row| {
+            Ok(Place {
+                chat: row.get(0)?,
+                topic: row.get(1)?,
+                message: row.get(2)?,
+            })
+        },
+    )
+}
+
+/// The batch whose status message is `message` of `chat`.
+pub fn batch_at(conn: &Connection, chat: i64, message: i64) -> Result<Option<i64>> {
+    conn.query_one(
+        "SELECT id FROM batch WHERE chat = ?1 AND message = ?2",
+        [chat, message],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Records the message a batch reports to from now on.
+pub fn move_batch(conn: &Connection, batch: i64, message: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE batch SET message = ?2 WHERE id = ?1",
+        [batch, message],
+    )?;
+    Ok(())
+}
+
+pub fn tally(conn: &Connection, batch: i64) -> Result<Tally> {
+    let (saved, bytes) = conn.query_one(
+        "SELECT saved, bytes FROM batch WHERE id = ?1",
+        [batch],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let waiting = conn.query_one(
+        "SELECT count(*) FROM task WHERE batch = ?1 AND error IS NULL",
+        [batch],
+        |row| row.get(0),
+    )?;
+    let failed = conn
+        .prepare(
+            "SELECT label, error FROM task WHERE batch = ?1 AND error IS NOT NULL ORDER BY id",
+        )?
+        .query_map([batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    Ok(Tally {
+        saved,
+        bytes,
+        waiting,
+        failed,
+    })
+}
+
+/// Records whether the status message of a batch lacks the batch's current text.
+pub fn set_stale(conn: &Connection, batch: i64, stale: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE batch SET stale = ?2 WHERE id = ?1",
+        params![batch, stale],
+    )?;
+    Ok(())
+}
+
+/// The batches whose status message lacks their current text.
+pub fn stale(conn: &Connection) -> Result<Vec<i64>> {
+    conn.prepare("SELECT id FROM batch WHERE stale ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+/// Forgets a batch that has no task left and whose status message shows its summary.
+pub fn close(conn: &Connection, batch: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM batch WHERE id = ?1 AND NOT stale
+            AND NOT EXISTS (SELECT 1 FROM task WHERE batch = ?1)",
+        [batch],
+    )?;
+    Ok(())
+}
+
+/// How many tasks wait.
+pub fn waiting(conn: &Connection) -> Result<u64> {
+    conn.query_one("SELECT count(*) FROM task WHERE error IS NULL", [], |row| {
+        row.get(0)
+    })
+}

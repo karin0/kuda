@@ -1,0 +1,62 @@
+# Kuda
+
+A Telegram bot that saves the files its owner forwards to it. Forward a video, a file,
+a photo, music, a voice message or a video note to the bot, and it has a local Bot API
+server download the file and moves the file into a download directory.
+
+A batch of forwarded files shares one status message, which shows the file being
+downloaded with its progress and speed, and ends as the number and total size of the
+saved files. A file that failed is listed there with its reason. The Retry button
+under the message queues the failed files again, and so does forwarding a failed file
+once more.
+
+A file is saved as `<name> [<file_unique_id>].<extension>`, where the name is the one
+its sender gave it, or the time its message was sent for a file without one. Telegram
+gives a file the same `file_unique_id` every time it is sent, so the bot answers a file
+whose id is already in a name of the download directory with that name and does not
+download it again. Renaming a saved file keeps this working as long as the bracketed
+id stays at the end of its name, before the extension, and deleting the file lets the
+bot download it again.
+
+## Requirements
+
+Kuda needs a [local Bot API server](https://core.telegram.org/bots/api#using-a-local-bot-api-server)
+started with `--local`, which downloads files of any size that Telegram allows. The
+directory where the server keeps this bot's files, named after the bot's token, has to
+be visible to Kuda on the filesystem of the download directory, since Kuda moves each
+file with a rename. Kuda needs write access to the subdirectories that the server
+stores completed files in (`videos`, `documents`, `photos`, `music`, `voice` and
+`video_notes`) and read access to `temp`.
+
+The server deletes downloaded files that stay in its directory, so a file Kuda failed
+to move has to be retried before the server removes it, or it is downloaded again.
+
+## Configuration
+
+Kuda reads its environment:
+
+- `TELEGRAM_BOT_TOKEN`, required.
+- `TELEGRAM_API_BASE_URL`, required, the address of the local Bot API server, such as
+  `http://127.0.0.1:8081`.
+- `OWNER_ID`, required, the id of the one Telegram user the bot serves. Messages from
+  anyone else are ignored.
+- `SERVER_DIR`, required, the server's directory for this bot as Kuda sees it.
+- `DOWNLOAD_DIR`, required, where the files are saved.
+- `DB_PATH`, defaulting to `kuda.db` in the working directory, the SQLite database of
+  the files still to download.
+
+## Running
+
+```sh
+cargo build --release
+target/release/kuda
+```
+
+Kuda logs to the journal when it runs as a systemd service, and to stderr elsewhere.
+`RUST_LOG` sets the level. The files that are waiting or failed are in the database, so
+a restarted bot continues with them, and it also receives what was forwarded while it
+was down.
+
+## Checks
+
+See `./check.sh`.

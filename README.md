@@ -17,7 +17,10 @@ gives a file the same `file_unique_id` every time it is sent, so the bot answers
 whose id is already in a name of the download directory with that name and does not
 download it again. Renaming a saved file keeps this working as long as the bracketed
 id stays at the end of its name, before the extension, and deleting the file lets the
-bot download it again.
+bot download it again. The bot replies to each forwarded file with the name it saves
+the file under, so searching the chat for the id in a saved file's name finds the
+message the file came from. The reply leaves out the extension of a file without a
+name of its own, which only the download decides.
 
 ## Requirements
 

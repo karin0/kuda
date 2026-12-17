@@ -198,9 +198,10 @@ impl App {
             self.reply(message, &format!("Already saved as {name}"));
             return Ok(());
         }
-        if let Some(batch) = db::retry_file(&self.conn, media.unique, media.file)? {
-            self.reply(message, "Retrying");
-            return self.resume(batch);
+        if let Some(task) = db::retry_file(&self.conn, media.unique, media.file)? {
+            let name = name::tagged(&task.label, task.named, &task.unique, None);
+            self.reply(message, &format!("Retrying: {name}"));
+            return self.resume(task.batch);
         }
         if db::queued(&self.conn, media.unique)? {
             self.reply(message, "Already queued");
@@ -212,14 +213,34 @@ impl App {
             Some(name) => (name, true),
             None => (name::moment(sent, &self.zone)?, false),
         };
-        let tx = self.conn.unchecked_transaction()?;
-        let batch = if let Some(batch) = db::open_batch(&tx, message.chat.id, message.topic())? {
-            batch
-        } else {
-            let Some(batch) = self.new_batch(&tx, message, &label, media.size)? else {
+        let (chat, topic) = (message.chat.id, message.topic());
+        let queued = format!(
+            "Queued: {}",
+            name::tagged(&label, named, media.unique, None)
+        );
+        // The reply is what the owner finds by searching the chat for a saved file's
+        // name, so a file is queued only once its reply is sent. A chat that takes no
+        // message from the bot cannot be told so either. Any other failure ends the
+        // process with the update unconfirmed, so the file arrives again.
+        match self.client.send(&SendMessage {
+            reply_parameters: Some(replying(message)),
+            ..SendMessage::new(chat, topic, &queued)
+        }) {
+            Ok(_) => {}
+            Err(
+                error @ Error::Rejected {
+                    code: 400 | 403, ..
+                },
+            ) => {
+                log::error!("{label} dropped, no reply in {chat}: {error}");
                 return Ok(());
-            };
-            batch
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let batch = match db::open_batch(&tx, chat, topic)? {
+            Some(batch) => batch,
+            None => self.new_batch(&tx, chat, topic, &label, media.size)?,
         };
         db::add_task(
             &tx,
@@ -246,17 +267,16 @@ impl App {
         Ok(())
     }
 
-    /// Sends the status message of a new batch for the file `label` that `message`
-    /// carries, and records the batch, or returns `None` where the chat takes no
-    /// message from the bot.
+    /// Sends the status message of a new batch at `chat` and `topic` for its first
+    /// file, `label` of `size`, and records the batch.
     fn new_batch(
         &self,
         tx: &Connection,
-        message: &Message,
+        chat: i64,
+        topic: Option<i64>,
         label: &str,
         size: Option<u64>,
-    ) -> Result<Option<i64>> {
-        let (chat, topic) = (message.chat.id, message.topic());
+    ) -> Result<i64> {
         // When nothing is being downloaded, the download of the file starts as soon as
         // its task is recorded, which needs this message first.
         let starting = self.fetching.is_none().then_some(status::Progress {
@@ -272,31 +292,15 @@ impl App {
             },
             starting.as_ref(),
         );
-        match self.client.send(&SendMessage {
-            reply_parameters: Some(replying(message)),
-            ..SendMessage::new(chat, topic, &text)
-        }) {
-            Ok(sent) => Ok(Some(db::new_batch(
-                tx,
-                &db::Place {
-                    chat,
-                    topic,
-                    message: sent.id,
-                },
-            )?)),
-            // A chat that takes no message from the bot cannot be told so either. Any
-            // other failure ends the process with the update unconfirmed, so the file
-            // arrives again.
-            Err(
-                error @ Error::Rejected {
-                    code: 400 | 403, ..
-                },
-            ) => {
-                log::error!("{label} dropped, no status message in {chat}: {error}");
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
+        let sent = self.client.send(&SendMessage::new(chat, topic, &text))?;
+        Ok(db::new_batch(
+            tx,
+            &db::Place {
+                chat,
+                topic,
+                message: sent.id,
+            },
+        )?)
     }
 
     /// A press on the button under a batch's status message.
@@ -404,7 +408,7 @@ impl App {
             })?;
         let served = relative.file_name().unwrap_or_default().to_string_lossy();
         let from = self.served.join(relative);
-        let name = name::tagged(&task.label, task.named, &task.unique, &served);
+        let name = name::tagged(&task.label, task.named, &task.unique, Some(&served));
         let to = self.saved.join(&name);
         // A hard link would keep an existing file as well, but the kernel refuses one to
         // a file of another user that the linker cannot write, which the server's can be.

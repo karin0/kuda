@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
 /// A file to save.
 pub struct Task {
@@ -120,19 +120,21 @@ pub fn next(conn: &Connection) -> Result<Option<Task>> {
         "SELECT id, batch, uniq, file, label, named, size FROM task
             WHERE error IS NULL ORDER BY id LIMIT 1",
         [],
-        |row| {
-            Ok(Task {
-                id: row.get(0)?,
-                batch: row.get(1)?,
-                unique: row.get(2)?,
-                file: row.get(3)?,
-                label: row.get(4)?,
-                named: row.get(5)?,
-                size: row.get(6)?,
-            })
-        },
+        task,
     )
     .optional()
+}
+
+fn task(row: &Row<'_>) -> Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        batch: row.get(1)?,
+        unique: row.get(2)?,
+        file: row.get(3)?,
+        label: row.get(4)?,
+        named: row.get(5)?,
+        size: row.get(6)?,
+    })
 }
 
 /// Counts a task's file of `bytes` as saved and forgets the task.
@@ -163,14 +165,14 @@ pub fn retry(conn: &Connection, batch: i64) -> Result<usize> {
 }
 
 /// Puts the failed task of the file `unique` back in the queue with `file`, the
-/// `file_id` it arrived with again, and returns its batch. A `file_id` belongs to one
-/// bot, so the stored one may be of a bot that has been replaced since.
-pub fn retry_file(conn: &Connection, unique: &str, file: &str) -> Result<Option<i64>> {
+/// `file_id` it arrived with again, and returns it. A `file_id` belongs to one bot, so
+/// the stored one may be of a bot that has been replaced since.
+pub fn retry_file(conn: &Connection, unique: &str, file: &str) -> Result<Option<Task>> {
     conn.query_one(
         "UPDATE task SET error = NULL, file = ?2 WHERE uniq = ?1 AND error IS NOT NULL
-            RETURNING batch",
+            RETURNING id, batch, uniq, file, label, named, size",
         [unique, file],
-        |row| row.get(0),
+        task,
     )
     .optional()
 }

@@ -24,6 +24,9 @@ const STRANGER: i64 = 8;
 const CLOSED: u16 = 0;
 /// The id the server gives the first message the bot sends.
 const FIRST_SENT: i64 = 100;
+/// The status message of the first batch, which the bot sends after its reply to the
+/// first file.
+const STATUS: i64 = FIRST_SENT + 1;
 /// The status of a batch whose one file, `clip.mp4` of 9 bytes, starts downloading.
 const STARTING: &str = "1/1 · clip.mp4\n░░░░░░░░░░ 0% · 0 B / 9 B";
 
@@ -390,15 +393,18 @@ fn a_forwarded_video_is_moved_into_the_download_directory_under_its_tagged_name(
     let _bot = world.bot();
     world.video(5, "U1", "clip.mp4", 9);
 
+    let queued = world.nth("sendMessage", 0);
+    assert_eq!(queued["text"], "Queued: clip [U1].mp4");
+    assert_eq!(queued["chat_id"], OWNER);
+    assert_eq!(queued["reply_parameters"]["message_id"], 5);
     // Nothing else is being downloaded, so the status shows the download at once.
-    let status = world.nth("sendMessage", 0);
+    let status = world.nth("sendMessage", 1);
     assert_eq!(status["text"], STARTING);
-    assert_eq!(status["chat_id"], OWNER);
-    assert_eq!(status["reply_parameters"]["message_id"], 5);
+    assert!(status.get("reply_parameters").is_none(), "{status}");
     assert_eq!(world.nth("getFile", 0)["file_id"], "id of U1");
 
     world.complete("videos/file_0.mp4", "the video");
-    assert_eq!(world.shown("Saved 1 file, 9 B")["message_id"], FIRST_SENT);
+    assert_eq!(world.shown("Saved 1 file, 9 B")["message_id"], STATUS);
     assert_eq!(
         fs::read_to_string(world.saved("clip [U1].mp4")).expect("the saved file"),
         "the video"
@@ -414,7 +420,7 @@ fn an_update_is_confirmed_once_its_file_is_queued() {
     let (queued, confirmed) = world.wait("the poll past the update", |calls| {
         let position = |found: &dyn Fn(&Call) -> bool| calls.iter().position(found);
         Some((
-            position(&|call| call.method == "sendMessage")?,
+            position(&|call| call.body["text"] == STARTING)?,
             position(&|call| call.method == "getUpdates" && call.body["offset"] == 2)?,
         ))
     });
@@ -432,6 +438,10 @@ fn a_photo_is_saved_in_its_largest_size_under_the_time_it_was_sent() {
             {"file_id": "small", "file_unique_id": "S1", "file_size": 1},
             {"file_id": "large", "file_unique_id": "L1", "file_size": 5},
         ]}),
+    );
+    assert_eq!(
+        world.nth("sendMessage", 0)["text"],
+        "Queued: 1970-01-02 01-02-03 [L1]"
     );
     assert_eq!(world.nth("getFile", 0)["file_id"], "large");
     world.complete("photos/file_0.jpg", "photo");
@@ -510,7 +520,7 @@ fn files_forwarded_during_a_download_join_its_status_message() {
     world.nth("getFile", 0);
     world.video(6, "U2", "two.mp4", 3);
     world.video(7, "U1", "one again.mp4", 3);
-    assert_eq!(world.nth("sendMessage", 1)["text"], "Already queued");
+    assert_eq!(world.nth("sendMessage", 3)["text"], "Already queued");
 
     world.complete("videos/file_0.mp4", "one");
     world.nth("getFile", 1);
@@ -518,7 +528,7 @@ fn files_forwarded_during_a_download_join_its_status_message() {
     world.shown("Saved 2 files, 6 B");
     assert!(world.saved("one [U1].mp4").exists());
     assert!(world.saved("two [U2].mp4").exists());
-    assert_eq!(world.count("sendMessage"), 2);
+    assert_eq!(world.count("sendMessage"), 4);
 }
 
 #[test]
@@ -611,7 +621,7 @@ fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
     );
 
     let mark = world.mark();
-    world.press(FIRST_SENT);
+    world.press(STATUS);
     let restarted = world.edited_since(mark);
     assert_eq!(restarted["text"], STARTING);
     assert!(restarted.get("reply_markup").is_none(), "{restarted}");
@@ -625,7 +635,7 @@ fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
         "Failed:\n• clip.mp4: file_path /elsewhere/videos/file_0.mp4 is outside the bot's directory",
     );
 
-    world.press(FIRST_SENT);
+    world.press(STATUS);
     world.nth("getFile", 2);
     world.complete("videos/file_0.mp4", "the video");
     world.shown("Saved 1 file, 9 B");
@@ -674,7 +684,7 @@ fn a_waiting_file_is_fetched_again_after_a_restart() {
     world.complete("videos/file_0.mp4", "the video");
     world.shown("Saved 1 file, 9 B");
     assert!(world.saved("clip [U1].mp4").exists());
-    assert_eq!(world.count("sendMessage"), 1);
+    assert_eq!(world.count("sendMessage"), 2);
 }
 
 #[test]
@@ -716,9 +726,9 @@ fn a_summary_for_a_deleted_status_message_is_sent_as_a_new_message() {
     let _bot = world.bot();
     world.video(5, "U1", "clip.mp4", 9);
     world.nth("getFile", 0);
-    world.state().deleted.push(FIRST_SENT);
+    world.state().deleted.push(STATUS);
     world.complete("videos/file_0.mp4", "the video");
-    assert_eq!(world.nth("sendMessage", 1)["text"], "Saved 1 file, 9 B");
+    assert_eq!(world.nth("sendMessage", 2)["text"], "Saved 1 file, 9 B");
 }
 
 #[test]
@@ -755,11 +765,11 @@ fn a_failed_file_forwarded_again_is_fetched_again_by_its_new_file_id() {
             "file_name": "clip.mp4", "file_size": 9,
         }}),
     );
-    let retrying = world.nth("sendMessage", 1);
-    assert_eq!(retrying["text"], "Retrying");
+    let retrying = world.nth("sendMessage", 2);
+    assert_eq!(retrying["text"], "Retrying: clip [U1].mp4");
     assert_eq!(retrying["reply_parameters"]["message_id"], 6);
     let restarted = world.edited_since(mark);
-    assert_eq!(restarted["message_id"], FIRST_SENT);
+    assert_eq!(restarted["message_id"], STATUS);
     assert_eq!(restarted["text"], STARTING);
     assert_eq!(world.nth("getFile", 1)["file_id"], "new id of U1");
     world.complete("videos/file_0.mp4", "the video");
@@ -779,8 +789,7 @@ fn a_file_of_another_topic_during_a_download_waits_in_a_status_message_of_its_ow
             "video": {"file_id": "id of U2", "file_unique_id": "U2", "file_size": 3},
         }),
     );
-    let queued = world.nth("sendMessage", 1);
-    assert_eq!(queued["text"], "Queued: 1 file");
+    let queued = world.shown("Queued: 1 file");
     assert_eq!(queued["message_thread_id"], 3);
 }
 
@@ -796,7 +805,7 @@ fn a_summary_telegram_refuses_for_a_while_is_shown_at_the_next_poll() {
 }
 
 #[test]
-fn a_file_whose_status_message_fails_for_a_while_arrives_again() {
+fn a_file_whose_reply_fails_for_a_while_arrives_again() {
     let world = World::new();
     let mut bot = world.bot();
     for _ in 0..3 {
@@ -807,7 +816,7 @@ fn a_file_whose_status_message_fails_for_a_while_arrives_again() {
     drop(bot);
 
     let _bot = world.bot();
-    assert_eq!(world.nth("sendMessage", 3)["text"], STARTING);
+    assert_eq!(world.nth("sendMessage", 3)["text"], "Queued: clip [U1].mp4");
     world.nth("getFile", 0);
 }
 

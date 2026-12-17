@@ -57,12 +57,12 @@ pub fn moment(date: i64, zone: &TimeZone) -> Result<String, jiff::Error> {
 
 /// The name the file `id` is saved under. A file its sender named keeps that name and
 /// its extension, and any other takes the extension of `served`, the name the Bot API
-/// server stored it under.
-pub fn tagged(label: &str, named: bool, id: &str, served: &str) -> String {
+/// server stored it under, which is unknown before the download.
+pub fn tagged(label: &str, named: bool, id: &str, served: Option<&str>) -> String {
     let (stem, extension) = if named {
         split(label)
     } else {
-        (label, split(served).1)
+        (label, served.and_then(|served| split(served).1))
     };
     let suffix = extension.map_or_else(
         || format!(" [{id}]"),
@@ -127,13 +127,19 @@ mod tests {
     #[test]
     fn a_named_file_keeps_its_own_extension_before_the_tag() {
         assert_eq!(
-            tagged("clip.final.mkv", true, "U1", "file_0.mp4"),
+            tagged("clip.final.mkv", true, "U1", Some("file_0.mp4")),
             "clip.final [U1].mkv"
         );
-        assert_eq!(tagged("README", true, "U1", "file_0.txt"), "README [U1]");
-        assert_eq!(tagged(".bashrc", true, "U1", "file_0"), ".bashrc [U1]");
         assert_eq!(
-            tagged("notes.a-very-long-suffix-here", true, "U1", "file_0"),
+            tagged("README", true, "U1", Some("file_0.txt")),
+            "README [U1]"
+        );
+        assert_eq!(
+            tagged(".bashrc", true, "U1", Some("file_0")),
+            ".bashrc [U1]"
+        );
+        assert_eq!(
+            tagged("notes.a-very-long-suffix-here", true, "U1", Some("file_0")),
             "notes.a-very-long-suffix-here [U1]"
         );
     }
@@ -141,15 +147,21 @@ mod tests {
     #[test]
     fn a_file_without_a_name_takes_the_extension_the_server_stored_it_under() {
         assert_eq!(
-            tagged("2026-12-18 01-23-45", false, "U1", "file_3.jpg"),
+            tagged("2026-12-18 01-23-45", false, "U1", Some("file_3.jpg")),
             "2026-12-18 01-23-45 [U1].jpg"
         );
-        assert_eq!(tagged("then", false, "U1", "file_3"), "then [U1]");
+        assert_eq!(tagged("then", false, "U1", Some("file_3")), "then [U1]");
+        assert_eq!(tagged("then", false, "U1", None), "then [U1]");
     }
 
     #[test]
     fn a_long_name_is_cut_at_a_character_to_fit_a_file_name() {
-        let name = tagged(&format!("{}.mp4", "字".repeat(200)), true, "U1", "file_0");
+        let name = tagged(
+            &format!("{}.mp4", "字".repeat(200)),
+            true,
+            "U1",
+            Some("file_0"),
+        );
         assert!(name.len() <= LONGEST, "{}", name.len());
         assert!(name.ends_with("字 [U1].mp4"), "{name}");
     }
@@ -173,7 +185,7 @@ mod tests {
         );
         assert_eq!(found("U"), None);
 
-        let named = tagged("movie [U2].mkv", true, "U3", "file_0.mkv");
+        let named = tagged("movie [U2].mkv", true, "U3", Some("file_0.mkv"));
         fs::write(directory.path().join(&named), "").expect("a file");
         assert_eq!(found("U3"), Some(directory.path().join(&named)));
         assert_eq!(found("U2"), None);

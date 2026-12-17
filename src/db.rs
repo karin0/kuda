@@ -37,6 +37,7 @@ pub struct Place {
 }
 
 /// How far a batch has come.
+#[derive(Default)]
 pub struct Tally {
     pub saved: u64,
     pub bytes: u64,

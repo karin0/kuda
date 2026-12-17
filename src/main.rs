@@ -60,25 +60,62 @@ struct App {
 /// The one download in progress, and the last measurement of it.
 struct Fetch {
     task: db::Task,
-    /// The bytes on disk at the last measurement. A download starts with those already
-    /// there, which the server may have downloaded while the bot was down.
-    got: u64,
-    at: Instant,
+    last: Measurement,
     due: Instant,
 }
 
+struct Measurement {
+    /// The bytes on disk.
+    got: u64,
+    at: Instant,
+    /// Bytes per second since the measurement before.
+    speed: Option<u64>,
+}
+
 impl Fetch {
-    /// Records that `got` bytes are on disk now, and returns the bytes per second since
-    /// the measurement before.
-    fn measure(&mut self, got: u64) -> Option<u64> {
+    /// A download that starts with `got` bytes on disk, which the server may have
+    /// downloaded while the bot was down.
+    fn new(task: db::Task, got: u64) -> Self {
         let now = Instant::now();
-        let speed = got.checked_sub(self.got).map(|grown| {
-            let millis = now.duration_since(self.at).as_millis().max(1);
-            u64::try_from(u128::from(grown) * 1000 / millis).unwrap_or(u64::MAX)
-        });
-        (self.got, self.at, self.due) = (got, now, now + TICK);
-        speed
+        Self {
+            task,
+            last: Measurement {
+                got,
+                at: now,
+                speed: None,
+            },
+            due: now + TICK,
+        }
     }
+
+    /// Records that `got` bytes are on disk now.
+    fn measure(&mut self, got: u64) {
+        let now = Instant::now();
+        let speed = (got.checked_sub(self.last.got))
+            .map(|grown| per_second(grown, now.duration_since(self.last.at)));
+        (self.last, self.due) = (
+            Measurement {
+                got,
+                at: now,
+                speed,
+            },
+            now + TICK,
+        );
+    }
+
+    fn progress(&self) -> status::Progress<'_> {
+        status::Progress {
+            label: &self.task.label,
+            got: self.last.got,
+            size: self.task.size,
+            speed: self.last.speed,
+        }
+    }
+}
+
+fn per_second(bytes: u64, time: Duration) -> u64 {
+    let millis = time.as_millis().max(1);
+    u64::try_from(u128::from(bytes) * 1000 / millis).unwrap_or(u64::MAX)
 }
 
 /// The file a message carries.
@@ -173,35 +210,14 @@ impl App {
             Some(name) => (name, true),
             None => (name::moment(sent, &self.zone)?, false),
         };
-        let (chat, topic) = (message.chat.id, message.topic());
         let tx = self.conn.unchecked_transaction()?;
-        let batch = match db::open_batch(&tx, chat, topic)? {
-            Some(batch) => batch,
-            None => match self.client.send(&SendMessage {
-                reply_parameters: Some(replying(message)),
-                ..SendMessage::new(chat, topic, "Queued")
-            }) {
-                Ok(sent) => db::new_batch(
-                    &tx,
-                    &db::Place {
-                        chat,
-                        topic,
-                        message: sent.id,
-                    },
-                )?,
-                // A chat that takes no message from the bot cannot be told so either. Any
-                // other failure ends the process with the update unconfirmed, so the
-                // file arrives again.
-                Err(
-                    error @ Error::Rejected {
-                        code: 400 | 403, ..
-                    },
-                ) => {
-                    log::error!("{label} dropped, no status message in {chat}: {error}");
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            },
+        let batch = if let Some(batch) = db::open_batch(&tx, message.chat.id, message.topic())? {
+            batch
+        } else {
+            let Some(batch) = self.new_batch(&tx, message, &label, media.size)? else {
+                return Ok(());
+            };
+            batch
         };
         db::add_task(
             &tx,
@@ -220,6 +236,59 @@ impl App {
             self.advance()?;
         }
         Ok(())
+    }
+
+    /// Sends the status message of a new batch for the file `label` that `message`
+    /// carries, and records the batch, or returns `None` where the chat takes no
+    /// message from the bot.
+    fn new_batch(
+        &self,
+        tx: &Connection,
+        message: &Message,
+        label: &str,
+        size: Option<u64>,
+    ) -> Result<Option<i64>> {
+        let (chat, topic) = (message.chat.id, message.topic());
+        // When nothing is being downloaded, the download of the file starts as soon as
+        // its task is recorded, which needs this message first.
+        let starting = self.fetching.is_none().then_some(status::Progress {
+            label,
+            got: 0,
+            size,
+            speed: None,
+        });
+        let text = status::render(
+            &db::Tally {
+                waiting: 1,
+                ..db::Tally::default()
+            },
+            starting.as_ref(),
+        );
+        match self.client.send(&SendMessage {
+            reply_parameters: Some(replying(message)),
+            ..SendMessage::new(chat, topic, &text)
+        }) {
+            Ok(sent) => Ok(Some(db::new_batch(
+                tx,
+                &db::Place {
+                    chat,
+                    topic,
+                    message: sent.id,
+                },
+            )?)),
+            // A chat that takes no message from the bot cannot be told so either. Any
+            // other failure ends the process with the update unconfirmed, so the file
+            // arrives again.
+            Err(
+                error @ Error::Rejected {
+                    code: 400 | 403, ..
+                },
+            ) => {
+                log::error!("{label} dropped, no status message in {chat}: {error}");
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// A press on the button under a batch's status message.
@@ -242,17 +311,21 @@ impl App {
     /// Shows that tasks of `batch` wait again, and starts on them when nothing is
     /// being downloaded.
     fn resume(&mut self, batch: i64) -> Result<()> {
-        self.show(batch, &db::tally(&self.conn, batch)?, None)?;
         if self.fetching.is_none() {
             self.advance()?;
+            if self.fetching.is_none() {
+                // Each file of the batch was in the download directory already, and
+                // the batch's summary shows that.
+                return Ok(());
+            }
         }
-        Ok(())
+        self.show(batch, &db::tally(&self.conn, batch)?)
     }
 
     /// Shows again each text of a batch at rest that Telegram did not take.
     fn flush(&self) -> Result<()> {
         for batch in db::stale(&self.conn)? {
-            self.show(batch, &db::tally(&self.conn, batch)?, None)?;
+            self.show(batch, &db::tally(&self.conn, batch)?)?;
             db::close(&self.conn, batch)?;
         }
         Ok(())
@@ -287,13 +360,7 @@ impl App {
                 // The receiver lives until the process exits.
                 let _ = events.send(Event::Fetched(fetched));
             });
-            let (got, now) = (self.on_disk(), Instant::now());
-            self.fetching = Some(Fetch {
-                task,
-                got,
-                at: now,
-                due: now + TICK,
-            });
+            self.fetching = Some(Fetch::new(task, self.on_disk()));
             break;
         }
         Ok(())
@@ -351,7 +418,7 @@ impl App {
         }
         let tally = db::tally(&self.conn, task.batch)?;
         if tally.waiting == 0 {
-            self.show(task.batch, &tally, None)?;
+            self.show(task.batch, &tally)?;
             db::close(&self.conn, task.batch)?;
         }
         Ok(())
@@ -360,18 +427,10 @@ impl App {
     /// Measures the download in progress and rewrites its status message.
     fn tick(&mut self) -> Result<()> {
         let got = self.on_disk();
-        let speed = (self.fetching.as_mut()).and_then(|fetch| fetch.measure(got));
-        let Some(Fetch { task, .. }) = &self.fetching else {
-            return Ok(());
-        };
-        let progress = status::Progress {
-            label: &task.label,
-            got,
-            size: task.size,
-            speed,
-        };
-        let tally = db::tally(&self.conn, task.batch)?;
-        self.show(task.batch, &tally, Some(&progress))
+        let fetch = self.fetching.as_mut().expect("a download in progress");
+        fetch.measure(got);
+        let batch = fetch.task.batch;
+        self.show(batch, &db::tally(&self.conn, batch)?)
     }
 
     /// The bytes of the download in progress that are on disk.
@@ -381,16 +440,15 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Rewrites the status message of `batch`, and sends a new one where Telegram no
-    /// longer takes the old one, as after the owner deleted it.
-    fn show(
-        &self,
-        batch: i64,
-        tally: &db::Tally,
-        progress: Option<&status::Progress<'_>>,
-    ) -> Result<()> {
+    /// Rewrites the status message of `batch` with its tally and the progress of its
+    /// file being downloaded, and sends a new one where Telegram no longer takes the
+    /// old one, as after the owner deleted it.
+    fn show(&self, batch: i64, tally: &db::Tally) -> Result<()> {
         let place = db::place(&self.conn, batch)?;
-        let text = status::render(tally, progress);
+        let progress = (self.fetching.as_ref())
+            .filter(|fetch| fetch.task.batch == batch)
+            .map(Fetch::progress);
+        let text = status::render(tally, progress.as_ref());
         let button = || {
             status::retryable(tally).then(|| {
                 ReplyMarkup::Keyboard(Keyboard {

@@ -26,8 +26,8 @@ started with `--local`, which downloads files of any size that Telegram allows. 
 directory where the server keeps this bot's files, named after the bot's token, has to
 be visible to Kuda on the filesystem of the download directory, since Kuda moves each
 file with a rename. Kuda needs write access to the subdirectories that the server
-stores completed files in (`videos`, `documents`, `photos`, `music`, `voice` and
-`video_notes`) and read access to `temp`.
+stores completed files in (`videos`, `animations`, `documents`, `photos`, `music`,
+`voice` and `video_notes`) and read access to `temp`.
 
 The server deletes downloaded files that stay in its directory, so a file Kuda failed
 to move has to be retried before the server removes it, or it is downloaded again.

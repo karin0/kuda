@@ -23,6 +23,13 @@ The server treats its directory as a cache and deletes files from it on its own,
 Kuda moves each file out with a rename that keeps an existing target, which needs both
 directories on one filesystem.
 
+## Files of a message
+
+Each message gives Kuda one file. A live photo holds a still and a short video, and its
+message also carries the still as `photo` for clients that predate live photos, so Kuda
+saves the still alone. Saving the video too would make one message queue several files,
+which every reply about a forwarded file would then have to cover.
+
 ## State
 
 The main thread owns the database and every decision. One thread polls for updates,

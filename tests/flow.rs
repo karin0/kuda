@@ -23,7 +23,7 @@ const OWNER: i64 = 7;
 const STRANGER: i64 = 8;
 const CLOSED: u16 = 0;
 /// The status of a batch whose one file, `clip.mp4` of 9 bytes, starts downloading.
-const STARTING: &str = "1/1 · clip.mp4\n░░░░░░░░░░ 0% · 0 B / 9 B";
+const STARTING: &str = "clip.mp4\n░░░░░░░░░░ 0% · 0 B / 9 B";
 
 /// One call the bot made, as the server saw it.
 #[derive(Clone)]
@@ -540,7 +540,7 @@ fn a_download_shows_how_much_of_the_file_is_in_the_servers_temp_directory() {
     world.wait("half of the file shown", |calls| {
         calls.iter().find_map(|call| {
             (call.body["text"].as_str()?)
-                .starts_with("1/1 · clip.mp4\n▓▓▓▓▓░░░░░ 50% · 500 B / 1000 B")
+                .starts_with("clip.mp4\n▓▓▓▓▓░░░░░ 50% · 500 B / 1000 B")
                 .then_some(())
         })
     });
@@ -565,7 +565,10 @@ fn files_forwarded_at_once_get_their_replies_above_one_status_message() {
     assert_eq!(world.nth("sendMessage", 0)["text"], "Queued: one [U1].mp4");
     assert_eq!(world.nth("sendMessage", 1)["text"], "Queued: two [U2].mp4");
     let status = world.nth("sendMessage", 2);
-    assert_eq!(status["text"], "1/2 · one.mp4\n░░░░░░░░░░ 0% · 0 B / 3 B");
+    assert_eq!(
+        status["text"],
+        "one.mp4\n░░░░░░░░░░ 0% · 0 B / 3 B\n1/2 · ░░░░░░░░░░ 0% · 0 B / 6 B"
+    );
 
     world.nth("getFile", 0);
     world.complete("videos/file_0.mp4", "one");
@@ -586,6 +589,23 @@ fn files_forwarded_at_once_get_their_replies_above_one_status_message() {
 }
 
 #[test]
+fn a_batch_with_a_file_of_unknown_size_shows_the_total_it_knows_as_a_lower_bound_without_a_bar() {
+    let world = World::new();
+    let _bot = world.bot();
+    world.messages(
+        OWNER,
+        &[
+            video("U1", "one.mp4", 3),
+            json!({"video": {"file_id": "id of U2", "file_unique_id": "U2"}}),
+        ],
+    );
+    assert_eq!(
+        world.nth("sendMessage", 2)["text"],
+        "one.mp4\n░░░░░░░░░░ 0% · 0 B / 3 B\n1/2 · 0 B / >3 B"
+    );
+}
+
+#[test]
 fn files_forwarded_during_a_download_join_its_status_message_which_moves_below_them() {
     let world = World::new();
     let _bot = world.bot();
@@ -599,9 +619,10 @@ fn files_forwarded_during_a_download_join_its_status_message_which_moves_below_t
     assert_eq!(world.nth("sendMessage", 2)["text"], "Queued: two [U2].mp4");
     assert_eq!(world.nth("sendMessage", 3)["text"], "Already queued");
     let moved = world.nth("sendMessage", 4);
+    let text = moved["text"].as_str().expect("a text");
     assert!(
-        (moved["text"].as_str().expect("a text")).starts_with("1/2 · one.mp4\n"),
-        "{moved}"
+        text.starts_with("one.mp4\n") && text.ends_with("\n1/2 · ░░░░░░░░░░ 0% · 0 B / 6 B"),
+        "{text}"
     );
     assert_eq!(world.nth("deleteMessage", 0)["message_id"], first);
 
@@ -807,7 +828,7 @@ fn a_download_the_server_went_on_with_during_a_restart_counts_its_speed_from_the
     let _bot = world.bot();
     assert_eq!(
         world.nth("editMessageText", 0)["text"],
-        "1/1 · clip.mp4\n▓▓▓▓▓░░░░░ 50% · 500 B / 1000 B · 0 B/s"
+        "clip.mp4\n▓▓▓▓▓░░░░░ 50% · 500 B / 1000 B · 0 B/s"
     );
 }
 

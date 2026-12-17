@@ -29,30 +29,33 @@ pub fn retryable(tally: &Tally) -> bool {
 pub fn render(tally: &Tally, progress: Option<&Progress<'_>>) -> String {
     let mut lines = Vec::new();
     if let Some(progress) = progress {
-        let done = tally.saved + tally.failed.len() as u64;
-        lines.push(format!(
-            "{}/{} · {}",
-            done + 1,
-            done + tally.waiting,
-            clip(progress.label)
-        ));
+        lines.push(clip(progress.label));
         let mut parts = vec![match progress.size.filter(|size| *size > 0) {
-            Some(size) => {
-                let got = progress.got.min(size);
-                format!(
-                    "{} {}% · {} / {}",
-                    bar(got, size),
-                    got * 100 / size,
-                    bytes(got),
-                    bytes(size)
-                )
-            }
+            Some(size) => meter(progress.got.min(size), size),
             None => bytes(progress.got),
         }];
         if let Some(speed) = progress.speed {
             parts.push(format!("{}/s", bytes(speed)));
         }
         lines.push(parts.join(" · "));
+        let done = tally.saved + tally.failed.len() as u64;
+        if done + tally.waiting > 1 {
+            // The bytes of the batch leave out the files of unknown size, and the
+            // failed files.
+            let got = tally.bytes + progress.size.map_or(0, |size| progress.got.min(size));
+            let size = tally.bytes + tally.expected;
+            let mut parts = vec![format!("{}/{}", done + 1, done + tally.waiting)];
+            if size > 0 {
+                // A share of a total that leaves out a file would show the batch as
+                // further along than it is, up to complete while that file downloads.
+                parts.push(if tally.partial {
+                    format!("{} / >{}", bytes(got), bytes(size))
+                } else {
+                    meter(got, size)
+                });
+            }
+            lines.push(parts.join(" · "));
+        }
     } else if tally.waiting > 0 {
         lines.push(format!("Queued: {}", files(tally.waiting)));
     } else {
@@ -78,6 +81,17 @@ pub fn render(tally: &Tally, progress: Option<&Progress<'_>>) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// A bar, the share and the bytes of `got` out of `size`.
+fn meter(got: u64, size: u64) -> String {
+    format!(
+        "{} {}% · {} / {}",
+        bar(got, size),
+        got * 100 / size,
+        bytes(got),
+        bytes(size)
+    )
 }
 
 fn bar(got: u64, size: u64) -> String {
@@ -121,6 +135,8 @@ mod tests {
             saved,
             bytes,
             waiting,
+            expected: 0,
+            partial: false,
             failed: failed
                 .iter()
                 .map(|(label, reason)| ((*label).to_owned(), (*reason).to_owned()))
@@ -129,21 +145,34 @@ mod tests {
     }
 
     #[test]
-    fn a_download_shows_its_place_in_the_batch_a_bar_the_sizes_and_the_speed() {
+    fn a_download_shows_a_bar_the_sizes_and_the_speed_and_its_batch_the_same_in_total() {
         let progress = Progress {
             label: "clip.mp4",
             got: (330 << 20) + (1 << 19),
             size: Some(516 << 20),
             speed: Some(11 << 20),
         };
+        let batch = Tally {
+            expected: 900 << 20,
+            ..tally(1, 100 << 20, 3, &[("a", "b")])
+        };
         assert_eq!(
-            render(&tally(1, 7, 3, &[("a", "b")]), Some(&progress)),
-            "3/5 · clip.mp4\n▓▓▓▓▓▓░░░░ 64% · 330.5 MiB / 516 MiB · 11 MiB/s"
+            render(&batch, Some(&progress)),
+            "clip.mp4\n▓▓▓▓▓▓░░░░ 64% · 330.5 MiB / 516 MiB · 11 MiB/s\n\
+             3/5 · ▓▓▓▓░░░░░░ 43% · 430.5 MiB / 1000 MiB"
+        );
+        let alone = Tally {
+            expected: 516 << 20,
+            ..tally(0, 0, 1, &[])
+        };
+        assert_eq!(
+            render(&alone, Some(&progress)),
+            "clip.mp4\n▓▓▓▓▓▓░░░░ 64% · 330.5 MiB / 516 MiB · 11 MiB/s"
         );
     }
 
     #[test]
-    fn a_download_of_unknown_size_shows_the_bytes_alone() {
+    fn a_download_of_unknown_size_shows_the_bytes_alone_and_is_left_out_of_the_total() {
         let progress = Progress {
             label: "clip.mp4",
             got: 2048,
@@ -152,7 +181,49 @@ mod tests {
         };
         assert_eq!(
             render(&tally(0, 0, 1, &[]), Some(&progress)),
-            "1/1 · clip.mp4\n2 KiB"
+            "clip.mp4\n2 KiB"
+        );
+        let batch = Tally {
+            expected: 1000,
+            partial: true,
+            ..tally(0, 0, 2, &[])
+        };
+        assert_eq!(
+            render(&batch, Some(&progress)),
+            "clip.mp4\n2 KiB\n1/2 · 0 B / >1000 B"
+        );
+        let after_one = Tally {
+            partial: true,
+            ..tally(1, 10 << 20, 1, &[])
+        };
+        assert_eq!(
+            render(&after_one, Some(&progress)),
+            "clip.mp4\n2 KiB\n2/2 · 10 MiB / >10 MiB"
+        );
+        let unknown = Tally {
+            partial: true,
+            ..tally(0, 0, 2, &[])
+        };
+        assert_eq!(render(&unknown, Some(&progress)), "clip.mp4\n2 KiB\n1/2");
+    }
+
+    #[test]
+    fn a_batch_with_a_file_of_unknown_size_shows_the_total_it_knows_as_a_lower_bound_without_a_bar()
+    {
+        let progress = Progress {
+            label: "clip.mp4",
+            got: 512,
+            size: Some(1024),
+            speed: None,
+        };
+        let batch = Tally {
+            expected: 1024,
+            partial: true,
+            ..tally(1, 1024, 2, &[])
+        };
+        assert_eq!(
+            render(&batch, Some(&progress)),
+            "clip.mp4\n▓▓▓▓▓░░░░░ 50% · 512 B / 1 KiB\n2/3 · 1.5 KiB / >2 KiB"
         );
     }
 

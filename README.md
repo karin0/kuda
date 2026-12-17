@@ -5,12 +5,13 @@ a photo, music, a voice message, a video note or a sticker to the bot, and it ha
 local Bot API server download the file and moves the file into a download directory.
 
 A batch of forwarded files shares one status message, which shows the file being
-downloaded with its progress and speed, and ends as the number and total size of the
-saved files. While files of the batch wait, the bot keeps the message at the bottom of
-the chat, sending it again below newer messages and deleting the old one. A file that
-failed is listed there with its reason. The Retry button
-under the message queues the failed files again, and so does forwarding a failed file
-once more.
+downloaded with its progress and speed, and for a batch of several files, the bytes of
+the whole batch done so far. A file whose size Telegram did not give is left out of
+that total, which then starts with `>` and shows no bar. The message ends as the number and total size
+of the saved files. While files of the batch wait, the bot keeps the message at the
+bottom of the chat, sending it again below newer messages and deleting the old one. A
+file that failed is listed there with its reason. The Retry button under the message
+queues the failed files again, and so does forwarding a failed file once more.
 
 A file is saved as `<name> [<file_unique_id>].<extension>`, where the name is the one
 its sender gave it. A file without one is named after the time its message was sent,

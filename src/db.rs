@@ -44,6 +44,10 @@ pub struct Tally {
     pub saved: u64,
     pub bytes: u64,
     pub waiting: u64,
+    /// The bytes of the waiting files whose size Telegram gave.
+    pub expected: u64,
+    /// Whether `expected` leaves out a waiting file that has no size from Telegram.
+    pub partial: bool,
     /// The label and the reason of each failed task.
     pub failed: Vec<(String, String)>,
 }
@@ -218,10 +222,11 @@ pub fn tally(conn: &Connection, batch: i64) -> Result<Tally> {
         [batch],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let waiting = conn.query_one(
-        "SELECT count(*) FROM task WHERE batch = ?1 AND error IS NULL",
+    let (waiting, expected, sized): (u64, u64, u64) = conn.query_one(
+        "SELECT count(*), coalesce(sum(size), 0), count(size) FROM task
+            WHERE batch = ?1 AND error IS NULL",
         [batch],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let failed = conn
         .prepare(
@@ -233,6 +238,8 @@ pub fn tally(conn: &Connection, batch: i64) -> Result<Tally> {
         saved,
         bytes,
         waiting,
+        expected,
+        partial: sized < waiting,
         failed,
     })
 }

@@ -448,7 +448,7 @@ fn a_forwarded_file_without_a_name_is_saved_under_the_time_its_original_was_sent
         OWNER,
         &json!({
             "message_id": 5, "date": 86_400 * 400,
-            "forward_origin": {"type": "hidden_user", "date": 86_400 + 3723},
+            "forward_origin": {"type": "hidden_user", "date": 86_400 + 3723, "sender_user_name": "A"},
             "voice": {"file_id": "note", "file_unique_id": "V1", "file_size": 5},
         }),
     );

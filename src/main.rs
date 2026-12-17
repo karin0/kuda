@@ -233,7 +233,13 @@ impl App {
             },
         )?;
         tx.commit()?;
-        log::info!("queued [{}] from message {}", media.unique, message.id);
+        let forwarded = (message.origin.as_ref())
+            .map_or_default(|origin| format!(", forwarded from {}", sender(&origin.sender)));
+        log::info!(
+            "queued [{}] from message {}{forwarded}",
+            media.unique,
+            message.id
+        );
         if self.fetching.is_none() {
             self.advance()?;
         }
@@ -517,6 +523,20 @@ impl App {
     }
 }
 
+/// The sender of the original of a forwarded message, as the log names it.
+fn sender(sender: &telegrafo::Sender) -> String {
+    use telegrafo::Sender;
+    match sender {
+        Sender::User { user } => format!("user {}", user.id),
+        Sender::HiddenUser { name } => format!("{name:?}"),
+        Sender::Chat { chat } => format!("chat {}", chat.id),
+        Sender::Channel { chat, message_id } => {
+            format!("message {message_id} of chat {}", chat.id)
+        }
+        Sender::Other => "an unknown sender".to_owned(),
+    }
+}
+
 fn replying(to: &Message) -> ReplyParameters {
     ReplyParameters {
         message_id: to.id,
@@ -645,5 +665,40 @@ fn main() -> Result<()> {
             Some(Event::Fetched(fetched)) => app.fetched(fetched)?,
             None => app.tick()?,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn the_log_names_the_sender_of_the_original_of_each_kind_of_forward() {
+        let named = |origin: Value| {
+            let origin: telegrafo::Origin = serde_json::from_value(origin).expect("an origin");
+            sender(&origin.sender)
+        };
+        assert_eq!(
+            named(json!({"type": "user", "date": 0, "sender_user": {"id": 5, "first_name": "A"}})),
+            "user 5"
+        );
+        assert_eq!(
+            named(json!({"type": "hidden_user", "date": 0, "sender_user_name": "B \"C\""})),
+            r#""B \"C\"""#
+        );
+        assert_eq!(
+            named(json!({"type": "chat", "date": 0, "sender_chat": {"id": -6}})),
+            "chat -6"
+        );
+        assert_eq!(
+            named(json!({"type": "channel", "date": 0, "chat": {"id": -1007}, "message_id": 8})),
+            "message 8 of chat -1007"
+        );
+        assert_eq!(
+            named(json!({"type": "bot", "date": 0})),
+            "an unknown sender"
+        );
     }
 }

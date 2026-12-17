@@ -332,7 +332,7 @@ impl App {
         let name = name::tagged(&task.label, task.named, &task.unique, &served);
         let to = self.saved.join(&name);
         // A hard link would keep an existing file as well, but the kernel refuses one to
-        // a file of another user that the linker cannot write, as the server's are.
+        // a file of another user that the linker cannot write, which the server's can be.
         renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE)
             .with_context(|| format!("{} to {}", from.display(), to.display()))?;
         log::info!("saved {name}");

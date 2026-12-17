@@ -92,7 +92,7 @@ fn bar(got: u64, size: u64) -> String {
         .collect()
 }
 
-fn bytes(count: u64) -> String {
+pub fn bytes(count: u64) -> String {
     format_size(count, BINARY.decimal_places(1))
 }
 

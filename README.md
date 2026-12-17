@@ -55,9 +55,10 @@ target/release/kuda
 
 Kuda logs to the journal when it runs as a systemd service, and to stderr elsewhere.
 `RUST_LOG` sets the level. At the info level, Kuda logs the message each file was
-forwarded in, so the id in a file's name leads to that message in the chat. The files
-that are waiting or failed are in the database, so a restarted bot continues with them,
-and it also receives what was forwarded while it was down.
+forwarded in, so the id in a file's name leads to that message in the chat. Kuda also
+logs the size of each saved file, how long its download took and its average speed. The
+files that are waiting or failed are in the database, so a restarted bot continues with
+them, and it also receives what was forwarded while it was down.
 
 ## Checks
 

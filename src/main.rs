@@ -60,6 +60,7 @@ struct App {
 /// The one download in progress, and the last measurement of it.
 struct Fetch {
     task: db::Task,
+    started: Instant,
     last: Measurement,
     due: Instant,
 }
@@ -79,6 +80,7 @@ impl Fetch {
         let now = Instant::now();
         Self {
             task,
+            started: now,
             last: Measurement {
                 got,
                 at: now,
@@ -368,19 +370,19 @@ impl App {
 
     /// The server answered for the download in progress.
     fn fetched(&mut self, fetched: Result<File, Error>) -> Result<()> {
-        let Fetch { task, .. } = self.fetching.take().expect("a download in progress");
+        let Fetch { task, started, .. } = self.fetching.take().expect("a download in progress");
         let outcome = fetched
             .map_err(anyhow::Error::from)
-            .and_then(|file| self.keep(&task, &file))
+            .and_then(|file| self.keep(&task, &file, started.elapsed()))
             // A path under the server's directory can hold the token.
             .map_err(|error| format!("{error:#}").replace(&self.token, "***"));
         self.settle(&task, outcome)?;
         self.advance()
     }
 
-    /// Moves the file the server downloaded for `task` into the download directory and
-    /// returns its size.
-    fn keep(&self, task: &db::Task, file: &File) -> Result<u64> {
+    /// Moves the file the server downloaded for `task` in `took` into the download
+    /// directory and returns its size.
+    fn keep(&self, task: &db::Task, file: &File, took: Duration) -> Result<u64> {
         let path = file.file_path.as_deref().context("no file_path")?;
         let relative = path
             .split_once(&format!("/{}/", self.token))
@@ -402,8 +404,13 @@ impl App {
         // a file of another user that the linker cannot write, which the server's can be.
         renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE)
             .with_context(|| format!("{} to {}", from.display(), to.display()))?;
-        log::info!("saved {name}");
-        Ok(to.metadata()?.len())
+        let bytes = to.metadata()?.len();
+        log::info!(
+            "saved {name}: {} in {took:.1?}, {}/s",
+            status::bytes(bytes),
+            status::bytes(per_second(bytes, took))
+        );
+        Ok(bytes)
     }
 
     /// Records how `task` ended, and once its batch has no task waiting, rewrites the

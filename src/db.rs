@@ -33,7 +33,9 @@ pub struct Arrival<'a> {
 pub struct Place {
     pub chat: i64,
     pub topic: Option<i64>,
-    pub message: i64,
+    /// The status message, which a new batch lacks until the end of the poll that
+    /// made it.
+    pub message: Option<i64>,
 }
 
 /// How far a batch has come.
@@ -53,7 +55,7 @@ pub fn open(path: &Path) -> Result<Connection> {
             id      INTEGER PRIMARY KEY,
             chat    INTEGER NOT NULL,
             topic   INTEGER,
-            message INTEGER NOT NULL,
+            message INTEGER,
             saved   INTEGER NOT NULL DEFAULT 0,
             bytes   INTEGER NOT NULL DEFAULT 0,
             stale   INTEGER NOT NULL DEFAULT 0
@@ -91,10 +93,10 @@ pub fn open_batch(conn: &Connection, chat: i64, topic: Option<i64>) -> Result<Op
     )
 }
 
-pub fn new_batch(conn: &Connection, place: &Place) -> Result<i64> {
+pub fn new_batch(conn: &Connection, chat: i64, topic: Option<i64>) -> Result<i64> {
     conn.execute(
-        "INSERT INTO batch (chat, topic, message) VALUES (?1, ?2, ?3)",
-        params![place.chat, place.topic, place.message],
+        "INSERT INTO batch (chat, topic) VALUES (?1, ?2)",
+        params![chat, topic],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -247,6 +249,13 @@ pub fn set_stale(conn: &Connection, batch: i64, stale: bool) -> Result<()> {
 /// The batches whose status message lacks their current text.
 pub fn stale(conn: &Connection) -> Result<Vec<i64>> {
     conn.prepare("SELECT id FROM batch WHERE stale ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+/// The batches that have a task waiting.
+pub fn open_batches(conn: &Connection) -> Result<Vec<i64>> {
+    conn.prepare("SELECT DISTINCT batch FROM task WHERE error IS NULL ORDER BY batch")?
         .query_map([], |row| row.get(0))?
         .collect()
 }

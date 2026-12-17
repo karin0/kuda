@@ -6,6 +6,7 @@ mod db;
 mod name;
 mod status;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -20,8 +21,9 @@ use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use telegrafo::{
-    AnswerCallbackQuery, Button, CallbackQuery, Client, Content, EditMessageText, Error, File,
-    GetFile, Keyboard, Message, Method, ReplyMarkup, ReplyParameters, SendMessage, Update,
+    AnswerCallbackQuery, Button, CallbackQuery, Client, Content, DeleteMessage, EditMessageText,
+    Error, File, GetFile, Keyboard, Message, Method, ReplyMarkup, ReplyParameters, SendMessage,
+    Update,
 };
 
 /// How long the server may take to download one file, which covers the largest file of
@@ -55,6 +57,9 @@ struct App {
     token: String,
     zone: TimeZone,
     fetching: Option<Fetch>,
+    /// The newest message at each chat and topic other than a status message, of those
+    /// the bot saw since it started, since a bot cannot read the history of a chat.
+    newest: HashMap<(i64, Option<i64>), i64>,
 }
 
 /// The one download in progress, and the last measurement of it.
@@ -189,6 +194,7 @@ impl App {
     }
 
     fn message(&mut self, message: &Message) -> Result<()> {
+        self.landed(message.chat.id, message.topic(), message.id);
         let Some(media) = Media::of(message) else {
             self.reply(message, HINT);
             return Ok(());
@@ -222,11 +228,8 @@ impl App {
         // name, so a file is queued only once its reply is sent. A chat that takes no
         // message from the bot cannot be told so either. Any other failure ends the
         // process with the update unconfirmed, so the file arrives again.
-        match self.client.send(&SendMessage {
-            reply_parameters: Some(replying(message)),
-            ..SendMessage::new(chat, topic, &queued)
-        }) {
-            Ok(_) => {}
+        match self.answer(message, &queued) {
+            Ok(()) => {}
             Err(
                 error @ Error::Rejected {
                     code: 400 | 403, ..
@@ -240,7 +243,8 @@ impl App {
         let tx = self.conn.unchecked_transaction()?;
         let batch = match db::open_batch(&tx, chat, topic)? {
             Some(batch) => batch,
-            None => self.new_batch(&tx, chat, topic, &label, media.size)?,
+            // `refresh` sends its status message below the replies of the poll.
+            None => db::new_batch(&tx, chat, topic)?,
         };
         db::add_task(
             &tx,
@@ -265,42 +269,6 @@ impl App {
             self.advance()?;
         }
         Ok(())
-    }
-
-    /// Sends the status message of a new batch at `chat` and `topic` for its first
-    /// file, `label` of `size`, and records the batch.
-    fn new_batch(
-        &self,
-        tx: &Connection,
-        chat: i64,
-        topic: Option<i64>,
-        label: &str,
-        size: Option<u64>,
-    ) -> Result<i64> {
-        // When nothing is being downloaded, the download of the file starts as soon as
-        // its task is recorded, which needs this message first.
-        let starting = self.fetching.is_none().then_some(status::Progress {
-            label,
-            got: 0,
-            size,
-            speed: None,
-        });
-        let text = status::render(
-            &db::Tally {
-                waiting: 1,
-                ..db::Tally::default()
-            },
-            starting.as_ref(),
-        );
-        let sent = self.client.send(&SendMessage::new(chat, topic, &text))?;
-        Ok(db::new_batch(
-            tx,
-            &db::Place {
-                chat,
-                topic,
-                message: sent.id,
-            },
-        )?)
     }
 
     /// A press on the button under a batch's status message.
@@ -334,13 +302,34 @@ impl App {
         self.show(batch, &db::tally(&self.conn, batch)?)
     }
 
-    /// Shows again each text of a batch at rest that Telegram did not take.
-    fn flush(&self) -> Result<()> {
+    /// Shows again each text other than a download's that Telegram did not take, and
+    /// moves the status message of each batch with files waiting below the messages
+    /// that came after it, which sends the first status message of a new batch.
+    fn refresh(&self) -> Result<()> {
         for batch in db::stale(&self.conn)? {
             self.show(batch, &db::tally(&self.conn, batch)?)?;
             db::close(&self.conn, batch)?;
         }
+        for batch in db::open_batches(&self.conn)? {
+            if !self.at_bottom(&db::place(&self.conn, batch)?) {
+                self.show(batch, &db::tally(&self.conn, batch)?)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Records that `message` is at `chat` and `topic`, and is not a status message.
+    fn landed(&mut self, chat: i64, topic: Option<i64>, message: i64) {
+        let newest = self.newest.entry((chat, topic)).or_insert(message);
+        *newest = message.max(*newest);
+    }
+
+    /// Whether the status message at `place` is below every other message there that
+    /// the bot knows of. Message ids grow in the order the messages are sent.
+    fn at_bottom(&self, place: &db::Place) -> bool {
+        place.message.is_some_and(|message| {
+            (self.newest.get(&(place.chat, place.topic))).is_none_or(|newest| *newest < message)
+        })
     }
 
     /// Starts the download of the first waiting task.
@@ -457,9 +446,12 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Rewrites the status message of `batch` with its tally and the progress of its
-    /// file being downloaded, and sends a new one where Telegram no longer takes the
-    /// old one, as after the owner deleted it.
+    /// Shows `batch` with its tally and the progress of its file being downloaded. The
+    /// status message of a batch with files waiting stays below the other messages of
+    /// its place, where the owner sees it, so the text replaces it with a new message
+    /// once another message came after it. Otherwise the text is edited into it, or
+    /// sent as a new message where Telegram no longer takes the old one, as after the
+    /// owner deleted it.
     fn show(&self, batch: i64, tally: &db::Tally) -> Result<()> {
         let place = db::place(&self.conn, batch)?;
         let progress = (self.fetching.as_ref())
@@ -476,52 +468,85 @@ impl App {
                 })
             })
         };
-        let shown = match self.client.send(&EditMessageText {
-            chat_id: place.chat,
-            message_id: place.message,
-            content: Content::Text(&text),
-            reply_markup: button(),
-        }) {
-            Ok(_) => true,
-            Err(Error::Rejected { description, .. })
-                if description.contains("message is not modified") =>
-            {
-                true
-            }
-            Err(error @ Error::Rejected { code: 400, .. }) => {
-                log::warn!("status of batch {batch}: {error}, sending a new one");
-                match self.client.send(&SendMessage {
-                    reply_markup: button(),
-                    ..SendMessage::new(place.chat, place.topic, &text)
-                }) {
-                    Ok(sent) => {
-                        db::move_batch(&self.conn, batch, sent.id)?;
-                        true
-                    }
-                    Err(error) => {
-                        log::warn!("status of batch {batch}: {error}");
-                        false
-                    }
+        let kept = (place.message).filter(|_| tally.waiting == 0 || self.at_bottom(&place));
+        let shown = match kept {
+            Some(message) => match self.client.send(&EditMessageText {
+                chat_id: place.chat,
+                message_id: message,
+                content: Content::Text(&text),
+                reply_markup: button(),
+            }) {
+                Ok(_) => true,
+                Err(Error::Rejected { description, .. })
+                    if description.contains("message is not modified") =>
+                {
+                    true
                 }
-            }
-            Err(error) => {
-                log::warn!("status of batch {batch}: {error}");
-                false
-            }
+                Err(error @ Error::Rejected { code: 400, .. }) => {
+                    log::warn!("status of batch {batch}: {error}, sending a new one");
+                    self.post(batch, &place, None, &text, button())?
+                }
+                Err(error) => {
+                    log::warn!("status of batch {batch}: {error}");
+                    false
+                }
+            },
+            None => self.post(batch, &place, place.message, &text, button())?,
         };
         // The text of a download is replaced within seconds. Any other text stays, so
-        // one that did not arrive is shown again by `flush`.
+        // one that did not arrive is shown again by `refresh`.
         if progress.is_none() {
             db::set_stale(&self.conn, batch, !shown)?;
         }
         Ok(())
     }
 
-    fn reply(&self, to: &Message, text: &str) {
-        if let Err(error) = self.client.send(&SendMessage {
+    /// Sends `text` as the status message of `batch` at `place`, deletes `replaced`,
+    /// the message it replaces, and returns whether Telegram took the text.
+    fn post(
+        &self,
+        batch: i64,
+        place: &db::Place,
+        replaced: Option<i64>,
+        text: &str,
+        markup: Option<ReplyMarkup<'_>>,
+    ) -> Result<bool> {
+        let sent = match self.client.send(&SendMessage {
+            reply_markup: markup,
+            ..SendMessage::new(place.chat, place.topic, text)
+        }) {
+            Ok(sent) => sent,
+            Err(error) => {
+                log::warn!("status of batch {batch}: {error}");
+                return Ok(false);
+            }
+        };
+        db::move_batch(&self.conn, batch, sent.id)?;
+        // Telegram refuses to delete a message sent more than 48 hours ago, which then
+        // stays with its last text.
+        if let Some(replaced) = replaced
+            && let Err(error) = self.client.send(&DeleteMessage {
+                chat_id: place.chat,
+                message_id: replaced,
+            })
+        {
+            log::warn!("status of batch {batch}: deleting {replaced}: {error}");
+        }
+        Ok(true)
+    }
+
+    /// Replies to `to` with `text`.
+    fn answer(&mut self, to: &Message, text: &str) -> Result<(), Error> {
+        let sent = self.client.send(&SendMessage {
             reply_parameters: Some(replying(to)),
             ..SendMessage::new(to.chat.id, to.topic(), text)
-        }) {
+        })?;
+        self.landed(to.chat.id, to.topic(), sent.id);
+        Ok(())
+    }
+
+    fn reply(&mut self, to: &Message, text: &str) {
+        if let Err(error) = self.answer(to, text) {
             log::warn!("reply to {}: {error}", to.id);
         }
     }
@@ -639,10 +664,11 @@ fn main() -> Result<()> {
         token,
         zone: TimeZone::system(),
         fetching: None,
+        newest: HashMap::new(),
     };
     log::info!("{} files waiting", db::waiting(&app.conn)?);
-    app.flush()?;
     app.advance()?;
+    app.refresh()?;
 
     thread::spawn(move || poll(&client, &confirmed, &events));
     let mut offset = 0;
@@ -658,12 +684,12 @@ fn main() -> Result<()> {
         };
         match event {
             Some(Event::Updates(updates)) => {
-                // A poll ends at least every `POLL` seconds.
-                app.flush()?;
                 for update in &updates {
                     app.update(update)?;
                     offset = update.id + 1;
                 }
+                // A poll ends at least every `POLL` seconds.
+                app.refresh()?;
                 offsets.send(offset)?;
             }
             Some(Event::Fetched(fetched)) => app.fetched(fetched)?,

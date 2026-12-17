@@ -22,11 +22,6 @@ const TOKEN: &str = "123:secret";
 const OWNER: i64 = 7;
 const STRANGER: i64 = 8;
 const CLOSED: u16 = 0;
-/// The id the server gives the first message the bot sends.
-const FIRST_SENT: i64 = 100;
-/// The status message of the first batch, which the bot sends after its reply to the
-/// first file.
-const STATUS: i64 = FIRST_SENT + 1;
 /// The status of a batch whose one file, `clip.mp4` of 9 bytes, starts downloading.
 const STARTING: &str = "1/1 · clip.mp4\n░░░░░░░░░░ 0% · 0 B / 9 B";
 
@@ -34,6 +29,7 @@ const STARTING: &str = "1/1 · clip.mp4\n░░░░░░░░░░ 0% · 0 
 #[derive(Clone)]
 struct Call {
     method: String,
+    /// The request, with the id the server gave the message that `sendMessage` sent.
     body: Value,
 }
 
@@ -43,14 +39,16 @@ struct State {
     /// The updates Telegram still holds, which a poll past them confirms.
     updates: Vec<Value>,
     last_update: i64,
-    sent: i64,
+    /// The id of the newest message of any chat, which the server numbers in the
+    /// order they are sent.
+    last_message: i64,
     /// The status and the answer of each coming `getFile`, which waits for one. The
     /// status `CLOSED` closes the connection with no answer.
     fetches: VecDeque<(u16, Value)>,
-    /// Refusals that the coming calls of `sendMessage` and `editMessageText` get before
-    /// the server takes one again.
-    refusals: VecDeque<(u16, Value)>,
-    /// Messages the owner deleted, which take no edit.
+    /// What the coming calls of `sendMessage` and `editMessageText` get before the
+    /// server takes each again: a refusal, or `None` for a call it takes.
+    refusals: VecDeque<Option<(u16, Value)>>,
+    /// Messages deleted by the owner or the bot, which take no edit or deletion.
     deleted: Vec<i64>,
 }
 
@@ -137,24 +135,36 @@ impl World {
         state.updates.push(update);
     }
 
-    /// A message `from` sends the bot in their private chat with it.
-    fn message(&self, from: i64, content: &Value) {
-        let mut message =
-            json!({"date": 0, "chat": {"id": from}, "from": {"id": from, "first_name": "A"}});
-        (message.as_object_mut().expect("an object"))
-            .extend(content.as_object().expect("an object").clone());
-        self.deliver(json!({"message": message}));
+    /// The messages `from` sends the bot in their private chat with it, all of which
+    /// the next poll takes, and their ids.
+    fn messages(&self, from: i64, contents: &[Value]) -> Vec<i64> {
+        let mut state = self.state();
+        (contents.iter())
+            .map(|content| {
+                state.last_message += 1;
+                let id = state.last_message;
+                let mut message = json!({
+                    "message_id": id, "date": 0,
+                    "chat": {"id": from}, "from": {"id": from, "first_name": "A"},
+                });
+                (message.as_object_mut().expect("an object"))
+                    .extend(content.as_object().expect("an object").clone());
+                state.last_update += 1;
+                let update_id = state.last_update;
+                (state.updates).push(json!({"update_id": update_id, "message": message}));
+                id
+            })
+            .collect()
     }
 
-    /// A video the owner forwards.
-    fn video(&self, message_id: i64, unique: &str, name: &str, size: u64) {
-        self.message(
-            OWNER,
-            &json!({"message_id": message_id, "video": {
-                "file_id": format!("id of {unique}"), "file_unique_id": unique,
-                "file_name": name, "file_size": size,
-            }}),
-        );
+    /// A message `from` sends the bot in their private chat with it, and its id.
+    fn message(&self, from: i64, content: &Value) -> i64 {
+        self.messages(from, std::slice::from_ref(content))[0]
+    }
+
+    /// A video the owner forwards, and the id of its message.
+    fn video(&self, unique: &str, name: &str, size: u64) -> i64 {
+        self.message(OWNER, &video(unique, name, size))
     }
 
     /// The owner presses the button under `message_id`.
@@ -188,11 +198,16 @@ impl World {
 
     /// Telegram refuses the bot's next message or edit with `status`.
     fn refuse(&self, status: u16, description: &str, retry_after: Option<u64>) {
-        self.state().refusals.push_back((
+        self.state().refusals.push_back(Some((
             status,
             json!({"ok": false, "error_code": status, "description": description,
                 "parameters": {"retry_after": retry_after}}),
-        ));
+        )));
+    }
+
+    /// Telegram takes the bot's next message or edit, before the refusals that follow.
+    fn take(&self) {
+        self.state().refusals.push_back(None);
     }
 
     fn fetched(&self, status: u16, answer: Value) {
@@ -275,6 +290,14 @@ impl World {
     }
 }
 
+/// The content of a message with a video.
+fn video(unique: &str, name: &str, size: u64) -> Value {
+    json!({"video": {
+        "file_id": format!("id of {unique}"), "file_unique_id": unique,
+        "file_name": name, "file_size": size,
+    }})
+}
+
 /// Reads one request and answers it as the Bot API server would.
 fn answer(mut stream: TcpStream, state: &Mutex<State>) {
     let mut request = Vec::new();
@@ -297,40 +320,56 @@ fn answer(mut stream: TcpStream, state: &Mutex<State>) {
     let method = path
         .strip_prefix(&format!("/bot{TOKEN}/"))
         .expect("a call with the token");
-    let body: Value = serde_json::from_str(&body).expect("a JSON body");
-    (state.lock().expect("the state").calls).push(Call {
-        method: method.to_owned(),
-        body: body.clone(),
-    });
+    let mut body: Value = serde_json::from_str(&body).expect("a JSON body");
+    let recorded = |body: &Value| {
+        (state.lock().expect("the state").calls).push(Call {
+            method: method.to_owned(),
+            body: body.clone(),
+        });
+    };
+    let refusal = if matches!(method, "sendMessage" | "editMessageText") {
+        (state.lock().expect("the state").refusals)
+            .pop_front()
+            .flatten()
+    } else {
+        None
+    };
+    if method != "sendMessage" || refusal.is_some() {
+        recorded(&body);
+    }
     let (status, answer) = match method {
         "getUpdates" => (200, json!({"ok": true, "result": poll(state, &body)})),
         "getFile" => fetch(state),
-        "sendMessage" | "editMessageText"
-            if !state.lock().expect("the state").refusals.is_empty() =>
-        {
-            let mut state = state.lock().expect("the state");
-            state.refusals.pop_front().expect("a refusal")
-        }
+        _ if let Some(refusal) = refusal => refusal,
         "sendMessage" => {
-            let mut state = state.lock().expect("the state");
-            state.sent += 1;
-            let id = FIRST_SENT + state.sent - 1;
+            let id = {
+                let mut state = state.lock().expect("the state");
+                state.last_message += 1;
+                state.last_message
+            };
+            body["message_id"] = json!(id);
+            recorded(&body);
             (200, json!({"ok": true, "result": {"message_id": id}}))
         }
-        "editMessageText" => {
-            if (state.lock().expect("the state").deleted)
-                .contains(&body["message_id"].as_i64().expect("a message id"))
-            {
+        "editMessageText" | "deleteMessage" => {
+            let id = body["message_id"].as_i64().expect("a message id");
+            let mut state = state.lock().expect("the state");
+            if state.deleted.contains(&id) {
+                let action = if method == "deleteMessage" {
+                    "delete"
+                } else {
+                    "edit"
+                };
                 (
                     400,
                     json!({"ok": false, "error_code": 400,
-                        "description": "Bad Request: message to edit not found"}),
+                        "description": format!("Bad Request: message to {action} not found")}),
                 )
+            } else if method == "deleteMessage" {
+                state.deleted.push(id);
+                (200, json!({"ok": true, "result": true}))
             } else {
-                (
-                    200,
-                    json!({"ok": true, "result": {"message_id": body["message_id"]}}),
-                )
+                (200, json!({"ok": true, "result": {"message_id": id}}))
             }
         }
         "answerCallbackQuery" => (200, json!({"ok": true, "result": true})),
@@ -391,12 +430,12 @@ fn fetch(state: &Mutex<State>) -> (u16, Value) {
 fn a_forwarded_video_is_moved_into_the_download_directory_under_its_tagged_name() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    let forwarded = world.video("U1", "clip.mp4", 9);
 
     let queued = world.nth("sendMessage", 0);
     assert_eq!(queued["text"], "Queued: clip [U1].mp4");
     assert_eq!(queued["chat_id"], OWNER);
-    assert_eq!(queued["reply_parameters"]["message_id"], 5);
+    assert_eq!(queued["reply_parameters"]["message_id"], forwarded);
     // Nothing else is being downloaded, so the status shows the download at once.
     let status = world.nth("sendMessage", 1);
     assert_eq!(status["text"], STARTING);
@@ -404,7 +443,10 @@ fn a_forwarded_video_is_moved_into_the_download_directory_under_its_tagged_name(
     assert_eq!(world.nth("getFile", 0)["file_id"], "id of U1");
 
     world.complete("videos/file_0.mp4", "the video");
-    assert_eq!(world.shown("Saved 1 file, 9 B")["message_id"], STATUS);
+    assert_eq!(
+        world.shown("Saved 1 file, 9 B")["message_id"],
+        status["message_id"]
+    );
     assert_eq!(
         fs::read_to_string(world.saved("clip [U1].mp4")).expect("the saved file"),
         "the video"
@@ -416,7 +458,7 @@ fn a_forwarded_video_is_moved_into_the_download_directory_under_its_tagged_name(
 fn an_update_is_confirmed_once_its_file_is_queued() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     let (queued, confirmed) = world.wait("the poll past the update", |calls| {
         let position = |found: &dyn Fn(&Call) -> bool| calls.iter().position(found);
         Some((
@@ -434,7 +476,7 @@ fn a_photo_is_saved_in_its_largest_size_under_the_time_it_was_sent() {
     fs::create_dir(world.served("photos")).expect("the server's directory");
     world.message(
         OWNER,
-        &json!({"message_id": 5, "date": 86_400 + 3723, "photo": [
+        &json!({"date": 86_400 + 3723, "photo": [
             {"file_id": "small", "file_unique_id": "S1", "file_size": 1},
             {"file_id": "large", "file_unique_id": "L1", "file_size": 5},
         ]}),
@@ -457,7 +499,7 @@ fn a_forwarded_file_without_a_name_is_saved_under_the_time_its_original_was_sent
     world.message(
         OWNER,
         &json!({
-            "message_id": 5, "date": 86_400 * 400,
+            "date": 86_400 * 400,
             "forward_origin": {"type": "hidden_user", "date": 86_400 + 3723, "sender_user_name": "A"},
             "voice": {"file_id": "note", "file_unique_id": "V1", "file_size": 5},
         }),
@@ -476,7 +518,7 @@ fn a_sticker_is_saved_under_the_time_it_was_sent() {
     world.message(
         OWNER,
         &json!({
-            "message_id": 5, "date": 86_400 + 3723,
+            "date": 86_400 + 3723,
             "sticker": {"file_id": "cat", "file_unique_id": "S1", "file_size": 5, "emoji": "😺"},
         }),
     );
@@ -490,7 +532,7 @@ fn a_sticker_is_saved_under_the_time_it_was_sent() {
 fn a_download_shows_how_much_of_the_file_is_in_the_servers_temp_directory() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 1000);
+    world.video("U1", "clip.mp4", 1000);
     world.nth("getFile", 0);
     fs::create_dir(world.served("temp")).expect("the server's directory");
     fs::write(world.served("temp/AbCdEf"), [0; 500]).expect("half of the file");
@@ -513,31 +555,92 @@ fn a_download_shows_how_much_of_the_file_is_in_the_servers_temp_directory() {
 }
 
 #[test]
-fn files_forwarded_during_a_download_join_its_status_message() {
+fn files_forwarded_at_once_get_their_replies_above_one_status_message() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "one.mp4", 3);
+    world.messages(
+        OWNER,
+        &[video("U1", "one.mp4", 3), video("U2", "two.mp4", 3)],
+    );
+    assert_eq!(world.nth("sendMessage", 0)["text"], "Queued: one [U1].mp4");
+    assert_eq!(world.nth("sendMessage", 1)["text"], "Queued: two [U2].mp4");
+    let status = world.nth("sendMessage", 2);
+    assert_eq!(status["text"], "1/2 · one.mp4\n░░░░░░░░░░ 0% · 0 B / 3 B");
+
     world.nth("getFile", 0);
-    world.video(6, "U2", "two.mp4", 3);
-    world.video(7, "U1", "one again.mp4", 3);
+    world.complete("videos/file_0.mp4", "one");
+    world.nth("getFile", 1);
+    world.complete("videos/file_1.mp4", "two");
+    let summary = world.shown("Saved 2 files, 6 B");
+    assert_eq!(summary["message_id"], status["message_id"]);
+
+    // A summary stays where it is.
+    world.message(OWNER, &json!({"text": "hi"}));
+    world.wait("the poll past the message", |calls| {
+        (calls.iter())
+            .find(|call| call.method == "getUpdates" && call.body["offset"] == 4)
+            .map(drop)
+    });
+    assert_eq!(world.count("sendMessage"), 4);
+    assert_eq!(world.count("deleteMessage"), 0);
+}
+
+#[test]
+fn files_forwarded_during_a_download_join_its_status_message_which_moves_below_them() {
+    let world = World::new();
+    let _bot = world.bot();
+    world.video("U1", "one.mp4", 3);
+    let first = world.nth("sendMessage", 1)["message_id"].clone();
+    world.nth("getFile", 0);
+    world.messages(
+        OWNER,
+        &[video("U2", "two.mp4", 3), video("U1", "one again.mp4", 3)],
+    );
+    assert_eq!(world.nth("sendMessage", 2)["text"], "Queued: two [U2].mp4");
     assert_eq!(world.nth("sendMessage", 3)["text"], "Already queued");
+    let moved = world.nth("sendMessage", 4);
+    assert!(
+        (moved["text"].as_str().expect("a text")).starts_with("1/2 · one.mp4\n"),
+        "{moved}"
+    );
+    assert_eq!(world.nth("deleteMessage", 0)["message_id"], first);
 
     world.complete("videos/file_0.mp4", "one");
     world.nth("getFile", 1);
     world.complete("videos/file_1.mp4", "two");
-    world.shown("Saved 2 files, 6 B");
+    let summary = world.shown("Saved 2 files, 6 B");
+    assert_eq!(summary["message_id"], moved["message_id"]);
     assert!(world.saved("one [U1].mp4").exists());
     assert!(world.saved("two [U2].mp4").exists());
-    assert_eq!(world.count("sendMessage"), 4);
+    assert_eq!(world.count("deleteMessage"), 1);
+}
+
+#[test]
+fn a_status_message_the_owner_deleted_during_a_download_comes_back_below_the_next_file() {
+    let world = World::new();
+    let _bot = world.bot();
+    world.video("U1", "one.mp4", 3);
+    let first = world.nth("sendMessage", 1)["message_id"].clone();
+    world.state().deleted.push(first.as_i64().expect("an id"));
+    world.nth("getFile", 0);
+    world.video("U2", "two.mp4", 3);
+    let moved = world.nth("sendMessage", 3);
+    assert_eq!(world.nth("deleteMessage", 0)["message_id"], first);
+
+    world.complete("videos/file_0.mp4", "one");
+    world.nth("getFile", 1);
+    world.complete("videos/file_1.mp4", "two");
+    let summary = world.shown("Saved 2 files, 6 B");
+    assert_eq!(summary["message_id"], moved["message_id"]);
 }
 
 #[test]
 fn downloads_shorter_than_a_tick_leave_their_status_message_to_the_summary() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "one.mp4", 3);
+    world.video("U1", "one.mp4", 3);
     world.nth("getFile", 0);
-    world.video(6, "U2", "two.mp4", 3);
+    world.video("U2", "two.mp4", 3);
     world.wait("the poll past the second file", |calls| {
         (calls.iter())
             .find(|call| call.method == "getUpdates" && call.body["offset"] == 3)
@@ -556,13 +659,13 @@ fn a_file_already_in_the_download_directory_is_not_fetched_again() {
     let world = World::new();
     fs::write(world.saved("renamed [U1].mkv"), "").expect("a saved file");
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     assert_eq!(
         world.nth("sendMessage", 0)["text"],
         "Already saved as renamed [U1].mkv"
     );
     // The bot answers in order, so it has decided on the video by now.
-    world.message(OWNER, &json!({"message_id": 6, "text": "hi"}));
+    world.message(OWNER, &json!({"text": "hi"}));
     world.nth("sendMessage", 1);
     assert_eq!(world.count("getFile"), 0);
 }
@@ -573,18 +676,18 @@ fn only_the_private_chat_with_the_owner_is_served_and_a_message_without_a_file_g
     let _bot = world.bot();
     world.message(
         STRANGER,
-        &json!({"message_id": 3, "video": {"file_id": "F", "file_unique_id": "U0"}}),
+        &json!({"video": {"file_id": "F", "file_unique_id": "U0"}}),
     );
     world.message(
         OWNER,
         &json!({
-            "message_id": 4, "chat": {"id": -100},
+            "chat": {"id": -100},
             "video": {"file_id": "G", "file_unique_id": "U1"},
         }),
     );
-    world.message(OWNER, &json!({"message_id": 5, "text": "hi"}));
+    let text = world.message(OWNER, &json!({"text": "hi"}));
     let hint = world.nth("sendMessage", 0);
-    assert_eq!(hint["reply_parameters"]["message_id"], 5);
+    assert_eq!(hint["reply_parameters"]["message_id"], text);
     assert!(
         hint["text"]
             .as_str()
@@ -608,7 +711,7 @@ fn an_owner_that_is_no_user_stops_the_bot() {
 fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
     world.fetched(
         400,
@@ -619,11 +722,13 @@ fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
         failed["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
         "retry"
     );
+    let status = failed["message_id"].as_i64().expect("an id");
 
     let mark = world.mark();
-    world.press(STATUS);
+    world.press(status);
     let restarted = world.edited_since(mark);
     assert_eq!(restarted["text"], STARTING);
+    assert_eq!(restarted["message_id"], status);
     assert!(restarted.get("reply_markup").is_none(), "{restarted}");
     world.nth("answerCallbackQuery", 0);
     world.nth("getFile", 1);
@@ -635,7 +740,7 @@ fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
         "Failed:\n• clip.mp4: file_path /elsewhere/videos/file_0.mp4 is outside the bot's directory",
     );
 
-    world.press(STATUS);
+    world.press(status);
     world.nth("getFile", 2);
     world.complete("videos/file_0.mp4", "the video");
     world.shown("Saved 1 file, 9 B");
@@ -646,7 +751,7 @@ fn a_failed_file_is_listed_with_a_button_that_fetches_it_again() {
 fn a_file_the_server_did_not_leave_where_it_said_fails_with_both_paths() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
     world.fetched(
         200,
@@ -669,7 +774,7 @@ fn a_file_the_server_did_not_leave_where_it_said_fails_with_both_paths() {
 fn a_waiting_file_is_fetched_again_after_a_restart() {
     let world = World::new();
     let bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
     world.wait("the poll past the update", |calls| {
         (calls.iter())
@@ -691,8 +796,9 @@ fn a_waiting_file_is_fetched_again_after_a_restart() {
 fn a_download_the_server_went_on_with_during_a_restart_counts_its_speed_from_the_restart() {
     let world = World::new();
     let bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 1000);
+    world.video("U1", "clip.mp4", 1000);
     world.nth("getFile", 0);
+    world.nth("sendMessage", 1);
     drop(bot);
     world.answer_the_killed();
     fs::create_dir(world.served("temp")).expect("the server's directory");
@@ -709,8 +815,9 @@ fn a_download_the_server_went_on_with_during_a_restart_counts_its_speed_from_the
 fn a_file_moved_before_a_stop_is_counted_after_the_restart() {
     let world = World::new();
     let bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
+    world.nth("sendMessage", 1);
     drop(bot);
     world.answer_the_killed();
     fs::write(world.saved("clip [U1].mp4"), "the video").expect("the moved file");
@@ -724,9 +831,10 @@ fn a_file_moved_before_a_stop_is_counted_after_the_restart() {
 fn a_summary_for_a_deleted_status_message_is_sent_as_a_new_message() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
+    let status = world.nth("sendMessage", 1)["message_id"].clone();
+    world.state().deleted.push(status.as_i64().expect("an id"));
     world.nth("getFile", 0);
-    world.state().deleted.push(STATUS);
     world.complete("videos/file_0.mp4", "the video");
     assert_eq!(world.nth("sendMessage", 2)["text"], "Saved 1 file, 9 B");
 }
@@ -735,7 +843,7 @@ fn a_summary_for_a_deleted_status_message_is_sent_as_a_new_message() {
 fn a_download_that_outlasts_the_servers_connection_is_waited_for_again() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     // The client gives up on a call after three connections, and the bot calls again.
     for _ in 0..3 {
         world.fetched(CLOSED, Value::Null);
@@ -749,59 +857,82 @@ fn a_download_that_outlasts_the_servers_connection_is_waited_for_again() {
 fn a_failed_file_forwarded_again_is_fetched_again_by_its_new_file_id() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
     world.fetched(
         400,
         json!({"ok": false, "error_code": 400, "description": "Bad Request: wrong file_id"}),
     );
-    world.shown("Failed:\n• clip.mp4: 400 Bad Request: wrong file_id");
+    let failed = world.shown("Failed:\n• clip.mp4: 400 Bad Request: wrong file_id");
 
-    let mark = world.mark();
-    world.message(
+    let forwarded = world.message(
         OWNER,
-        &json!({"message_id": 6, "video": {
+        &json!({"video": {
             "file_id": "new id of U1", "file_unique_id": "U1",
             "file_name": "clip.mp4", "file_size": 9,
         }}),
     );
     let retrying = world.nth("sendMessage", 2);
     assert_eq!(retrying["text"], "Retrying: clip [U1].mp4");
-    assert_eq!(retrying["reply_parameters"]["message_id"], 6);
-    let restarted = world.edited_since(mark);
-    assert_eq!(restarted["message_id"], STATUS);
-    assert_eq!(restarted["text"], STARTING);
+    assert_eq!(retrying["reply_parameters"]["message_id"], forwarded);
+    // The reply came after the status message, which moves below it.
+    let moved = world.nth("sendMessage", 3);
+    assert_eq!(moved["text"], STARTING);
+    assert_eq!(
+        world.nth("deleteMessage", 0)["message_id"],
+        failed["message_id"]
+    );
     assert_eq!(world.nth("getFile", 1)["file_id"], "new id of U1");
     world.complete("videos/file_0.mp4", "the video");
-    world.shown("Saved 1 file, 9 B");
+    let summary = world.shown("Saved 1 file, 9 B");
+    assert_eq!(summary["message_id"], moved["message_id"]);
 }
 
 #[test]
 fn a_file_of_another_topic_during_a_download_waits_in_a_status_message_of_its_own() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
+    world.shown(STARTING);
     world.message(
         OWNER,
         &json!({
-            "message_id": 6, "message_thread_id": 3, "is_topic_message": true,
+            "message_thread_id": 3, "is_topic_message": true,
             "video": {"file_id": "id of U2", "file_unique_id": "U2", "file_size": 3},
         }),
     );
     let queued = world.shown("Queued: 1 file");
     assert_eq!(queued["message_thread_id"], 3);
+    // A message in another topic leaves the status message of the first where it is.
+    assert_eq!(world.count("sendMessage"), 4);
+    assert_eq!(world.count("deleteMessage"), 0);
 }
 
 #[test]
 fn a_summary_telegram_refuses_for_a_while_is_shown_at_the_next_poll() {
     let world = World::new();
     let _bot = world.bot();
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.nth("getFile", 0);
+    world.shown(STARTING);
     world.refuse(429, "Too Many Requests: retry after 60", Some(60));
     world.complete("videos/file_0.mp4", "the video");
     world.nth_shown("Saved 1 file, 9 B", 1);
+}
+
+#[test]
+fn a_status_message_telegram_refuses_for_a_while_is_sent_at_the_next_poll() {
+    let world = World::new();
+    let _bot = world.bot();
+    world.take();
+    world.refuse(429, "Too Many Requests: retry after 60", Some(60));
+    world.video("U1", "clip.mp4", 9);
+    world.nth("getFile", 0);
+    let status = world.nth_shown(STARTING, 1);
+    world.complete("videos/file_0.mp4", "the video");
+    let summary = world.shown("Saved 1 file, 9 B");
+    assert_eq!(summary["message_id"], status["message_id"]);
 }
 
 #[test]
@@ -811,7 +942,7 @@ fn a_file_whose_reply_fails_for_a_while_arrives_again() {
     for _ in 0..3 {
         world.refuse(502, "Bad Gateway", None);
     }
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     assert!(!bot.ended());
     drop(bot);
 
@@ -825,7 +956,7 @@ fn a_file_in_a_chat_that_takes_no_message_is_dropped() {
     let world = World::new();
     let _bot = world.bot();
     world.refuse(403, "Forbidden: bot was blocked by the user", None);
-    world.video(5, "U1", "clip.mp4", 9);
+    world.video("U1", "clip.mp4", 9);
     world.wait("the poll past the update", |calls| {
         (calls.iter())
             .find(|call| call.method == "getUpdates" && call.body["offset"] == 2)

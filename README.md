@@ -6,7 +6,9 @@ local Bot API server download the file and moves the file into a download direct
 
 A batch of forwarded files shares one status message, which shows the file being
 downloaded with its progress and speed, and ends as the number and total size of the
-saved files. A file that failed is listed there with its reason. The Retry button
+saved files. While files of the batch wait, the bot keeps the message at the bottom of
+the chat, sending it again below newer messages and deleting the old one. A file that
+failed is listed there with its reason. The Retry button
 under the message queues the failed files again, and so does forwarding a failed file
 once more.
 

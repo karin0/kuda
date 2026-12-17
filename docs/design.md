@@ -51,6 +51,15 @@ batch counts its saved files and their bytes, since their tasks are gone. A fail
 task stays with its reason until the owner presses Retry on its batch or forwards the
 file again.
 
+While a task of a batch waits, its status message stays below every other message of
+its chat and topic, where the owner sees it. Once a message lands below it, such as a
+forwarded file or a reply of the bot, Kuda sends the text as a new message by the end
+of the poll and then deletes the old one. A new batch gets its first status message
+the same way, so files forwarded together show their replies first and one status
+message below them. A bot cannot read the history of a chat, so Kuda knows only the
+messages it received and sent since it started, and compares their ids, which grow
+in the order the messages are sent.
+
 The text of a download is replaced every few seconds, so one that Telegram refuses is
 only logged. A summary or a queue notice stays until the batch changes, so a batch
 whose text Telegram refused is marked `stale` and shown again after each poll until

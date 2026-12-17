@@ -215,6 +215,7 @@ impl App {
             },
         )?;
         tx.commit()?;
+        log::info!("queued [{}] from message {}", media.unique, message.id);
         if self.fetching.is_none() {
             self.advance()?;
         }
@@ -328,14 +329,13 @@ impl App {
             })?;
         let served = relative.file_name().unwrap_or_default().to_string_lossy();
         let from = self.served.join(relative);
-        let to = self
-            .saved
-            .join(name::tagged(&task.label, task.named, &task.unique, &served));
+        let name = name::tagged(&task.label, task.named, &task.unique, &served);
+        let to = self.saved.join(&name);
         // A hard link would keep an existing file as well, but the kernel refuses one to
         // a file of another user that the linker cannot write, as the server's are.
         renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE)
             .with_context(|| format!("{} to {}", from.display(), to.display()))?;
-        log::info!("saved {}", to.display());
+        log::info!("saved {name}");
         Ok(to.metadata()?.len())
     }
 

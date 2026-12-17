@@ -1,8 +1,8 @@
 # Kuda
 
 A Telegram bot that saves the files its owner forwards to it. Forward a video, a file,
-a photo, music, a voice message or a video note to the bot, and it has a local Bot API
-server download the file and moves the file into a download directory.
+a photo, music, a voice message, a video note or a sticker to the bot, and it has a
+local Bot API server download the file and moves the file into a download directory.
 
 A batch of forwarded files shares one status message, which shows the file being
 downloaded with its progress and speed, and ends as the number and total size of the
@@ -27,7 +27,7 @@ directory where the server keeps this bot's files, named after the bot's token, 
 be visible to Kuda on the filesystem of the download directory, since Kuda moves each
 file with a rename. Kuda needs write access to the subdirectories that the server
 stores completed files in (`videos`, `animations`, `documents`, `photos`, `music`,
-`voice` and `video_notes`) and read access to `temp`.
+`voice`, `video_notes` and `stickers`) and read access to `temp`.
 
 The server deletes downloaded files that stay in its directory, so a file Kuda failed
 to move has to be retried before the server removes it, or it is downloaded again.

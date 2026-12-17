@@ -35,7 +35,7 @@ const BACKOFF: Duration = Duration::from_secs(2);
 const LONGEST_BACKOFF: Duration = Duration::from_mins(5);
 
 const RETRY: &str = "retry";
-const HINT: &str = "Forward me a video, a file, a photo, music or a voice message, and I save it.";
+const HINT: &str = "Forward me a video, a file, a photo, music, a voice message, a video note or a sticker, and I save it.";
 
 enum Event {
     Updates(Vec<Update>),
@@ -114,6 +114,10 @@ impl<'a> Media<'a> {
             })
             .or_else(|| {
                 (message.video_note.as_ref())
+                    .map(|f| named(&f.file_id, &f.file_unique_id, &None, f.file_size))
+            })
+            .or_else(|| {
+                (message.sticker.as_ref())
                     .map(|f| named(&f.file_id, &f.file_unique_id, &None, f.file_size))
             })
             .or_else(|| {
